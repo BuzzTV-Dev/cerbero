@@ -526,8 +526,13 @@ on this phone. A second session starts from zero; disposal closes every ring
 descriptor and removes the files. Storage-pressure headroom must account for
 allocation overhead.
 
-The local phone build combines rebuilt demuxer/coreelements objects with the
-current prebuilt dependencies. Clean whole-package ARM64/ARMv7 CI remains a
-separate gate, running without release publication. Neither patch adds the
-mobile engine or its full storage/handover/reset matrix; app pins must change
-only after a new package has been built and verified.
+[Run 46726920784](https://github.com/BuzzTV-Dev/cerbero/actions/runs/46726920784)
+passes clean ARM64, ARMv7 and universal packaging from code revision e442d2b0,
+with release publishing disabled. A subsequent Pixel 4a APK links the ARM64
+SDK from that run and passes MPEG-TS rewind after wrap (request 75.555118 s →
+native 74.142, 74.642, 75.142 s), shared-session fullscreen entry/return and
+MPEG-TS → HLS stream reset. The old ring is closed before HLS opens from zero;
+HLS rewind, Go Live and expired-pause recovery also pass.
+
+Neither patch adds the mobile engine or its full storage-pressure and screen
+integration matrix. App prebuilt pins and defaults remain unchanged.
