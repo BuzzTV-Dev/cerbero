@@ -1,0 +1,619 @@
+From 5011e4f2d4e8fdbb1f61a248b5c6a3c133835fca Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Tue, 1 Dec 2026 20:40:48 +0200
+Subject: [PATCH] mpegtsdemux: report retained timeshift ranges for live
+ streams
+
+Convert upstream BUFFERING byte ranges to media time with the existing PCR
+index, preserving disjoint ranges and the current downloading range. Use
+the converted current range for a nonseekable source with timeshift
+buffering. Reject unknown byte durations instead of converting -1 into a
+multi-year duration, and avoid scaling with a zero byte-rate denominator
+before a second PCR observation.
+
+Keep queue2 BUFFERING summary and individual ranges within the retained
+ring after overwrite without changing its I/O bookkeeping. Cover live
+unknown-duration sources, byte/time conversion, upstream time ranges,
+disjoint/empty/initial ranges, ring wrap and percent queries.
+
+BuzzTV-only patch for the generated buzztv-1.28 source branch.
+---
+ .../gst/mpegtsdemux/mpegtspacketizer.c        |   6 +
+ .../gst-plugins-bad/gst/mpegtsdemux/tsdemux.c | 114 ++++++++-
+ .../tests/check/elements/mpegtsdemux.c        | 241 ++++++++++++++++++
+ .../gstreamer/plugins/elements/gstqueue2.c    |  30 ++-
+ .../gstreamer/tests/check/elements/queue2.c   |  68 +++++
+ 5 files changed, 450 insertions(+), 9 deletions(-)
+
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
+index 3a4c8cd133..5f9de28c0a 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
+@@ -2266,6 +2266,12 @@ mpegts_packetizer_offset_to_ts (MpegTSPacketizer2 * packetizer,
+       GST_TIME_ARGS (PCRTIME_TO_GSTTIME (lastpcr)), lastoffset,
+       packetizer->refoffset);
+ 
++  if (G_UNLIKELY (lastoffset == 0)) {
++    PACKETIZER_GROUP_UNLOCK (packetizer);
++    GST_LOG ("Not enough PCR observations to estimate a byte rate");
++    return GST_CLOCK_TIME_NONE;
++  }
++
+   /* Convert byte difference into time difference (and transformed from 27MHz to 1GHz) */
+   res =
+       PCRTIME_TO_GSTTIME (gst_util_uint64_scale (offset - packetizer->refoffset,
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+index 5d6ba4633f..2948f0a787 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+@@ -568,7 +568,8 @@ gst_ts_demux_get_duration (GstTSDemux * demux, GstClockTime * dur)
+   }
+ 
+   /* Get total size in bytes */
+-  if (gst_pad_peer_query_duration (base->sinkpad, GST_FORMAT_BYTES, &val)) {
++  if (gst_pad_peer_query_duration (base->sinkpad, GST_FORMAT_BYTES, &val)
++      && val >= 0) {
+     /* Convert it to duration */
+     *dur =
+         mpegts_packetizer_offset_to_ts (base->packetizer, val,
+@@ -579,6 +580,93 @@ gst_ts_demux_get_duration (GstTSDemux * demux, GstClockTime * dur)
+   return res;
+ }
+ 
++static gboolean
++gst_ts_demux_buffering_range_to_time (GstTSDemux * demux,
++    gint64 start, gint64 stop, GstClockTime * time_start, GstClockTime * time_stop)
++{
++  MpegTSBase *base = (MpegTSBase *) demux;
++
++  if (start < 0 || stop < start)
++    return FALSE;
++  /* Bytes before the first PCR have no earlier timestamp to seek to. */
++  start = MAX ((guint64) start, base->packetizer->refoffset);
++  if ((guint64) stop <= (guint64) start)
++    return FALSE;
++  *time_start = mpegts_packetizer_offset_to_ts (base->packetizer, start,
++      demux->program->pcr_pid);
++  *time_stop = mpegts_packetizer_offset_to_ts (base->packetizer, stop,
++      demux->program->pcr_pid);
++  return GST_CLOCK_TIME_IS_VALID (*time_start) &&
++      GST_CLOCK_TIME_IS_VALID (*time_stop) && *time_stop > *time_start;
++}
++
++/* queue2's ring reports retained byte ranges, not a stream duration. Convert
++ * them using the same PCR observations used for byte/time seeking. */
++static gboolean
++gst_ts_demux_query_buffering_time (GstTSDemux * demux, GstQuery * query)
++{
++  MpegTSBase *base = (MpegTSBase *) demux;
++  GstQuery *bytes_query;
++  gint64 start, stop, estimated, total_bytes;
++  GstClockTime current_start, current_stop;
++  guint converted = 0;
++  gboolean busy;
++  gint percent, avg_in, avg_out;
++  gint64 left;
++  GstBufferingMode mode;
++  guint i;
++
++  if (gst_pad_peer_query (base->sinkpad, query)) {
++    gst_query_parse_buffering_range (query, NULL, &start, &stop, NULL);
++    if (start >= 0 && stop >= start)
++      return TRUE;
++  }
++  if (!demux->program || base->packetizer->refoffset == -1)
++    return FALSE;
++
++  bytes_query = gst_query_new_buffering (GST_FORMAT_BYTES);
++  if (!gst_pad_peer_query (base->sinkpad, bytes_query)) {
++    gst_query_unref (bytes_query);
++    return FALSE;
++  }
++
++  /* The summary describes the current downloading range, not the envelope of
++   * all retained ranges: that envelope could bridge an unavailable gap. */
++  gst_query_parse_buffering_range (bytes_query, NULL, &start, &stop, &estimated);
++  if (!gst_ts_demux_buffering_range_to_time (demux, start, stop,
++          &current_start, &current_stop)) {
++    gst_query_unref (bytes_query);
++    return FALSE;
++  }
++  for (i = 0; i < gst_query_get_n_buffering_ranges (bytes_query); i++) {
++    GstClockTime time_start, time_stop;
++
++    gst_query_parse_nth_buffering_range (bytes_query, i, &start, &stop);
++    if (!gst_ts_demux_buffering_range_to_time (demux, start, stop,
++            &time_start, &time_stop))
++      continue;
++    if (gst_query_add_buffering_range (query, time_start, time_stop))
++      converted++;
++  }
++
++  if (converted == 0) {
++    gst_query_unref (bytes_query);
++    return FALSE;
++  }
++  gst_query_parse_buffering_percent (bytes_query, &busy, &percent);
++  gst_query_parse_buffering_stats (bytes_query, &mode, &avg_in, &avg_out, &left);
++  /* Unknown byte duration is not a finite download-completion estimate. */
++  if (!gst_pad_peer_query_duration (base->sinkpad, GST_FORMAT_BYTES, &total_bytes)
++      || total_bytes < 0)
++    estimated = -1;
++  gst_query_set_buffering_percent (query, busy, percent);
++  gst_query_set_buffering_stats (query, mode, avg_in, avg_out, left);
++  gst_query_set_buffering_range (query, GST_FORMAT_TIME,
++      current_start, current_stop, estimated);
++  gst_query_unref (bytes_query);
++  return TRUE;
++}
++
+ static gboolean
+ gst_ts_demux_srcpad_query (GstPad * pad, GstObject * parent, GstQuery * query)
+ {
+@@ -652,7 +740,22 @@ gst_ts_demux_srcpad_query (GstPad * pad, GstObject * parent, GstQuery * query)
+          * our own values here */
+         if (!seekable) {
+           GstClockTime dur;
+-          if (gst_ts_demux_get_duration (demux, &dur)) {
++          GstQuery *buffering = gst_query_new_buffering (GST_FORMAT_TIME);
++          GstBufferingMode mode;
++
++          if (gst_ts_demux_query_buffering_time (demux, buffering)) {
++            gst_query_parse_buffering_stats (buffering, &mode, NULL, NULL, NULL);
++            if (mode == GST_BUFFERING_TIMESHIFT) {
++              gint64 start, stop;
++
++              gst_query_parse_buffering_range (buffering, NULL, &start, &stop,
++                  NULL);
++              gst_query_set_seeking (query, GST_FORMAT_TIME, TRUE, start, stop);
++              seekable = TRUE;
++            }
++          }
++          gst_query_unref (buffering);
++          if (!seekable && gst_ts_demux_get_duration (demux, &dur)) {
+             gst_query_set_seeking (query, GST_FORMAT_TIME, TRUE, 0, dur);
+             GST_DEBUG_OBJECT (pad, "Gave duration: %" GST_TIME_FORMAT,
+                 GST_TIME_ARGS (dur));
+@@ -664,6 +767,13 @@ gst_ts_demux_srcpad_query (GstPad * pad, GstObject * parent, GstQuery * query)
+       }
+       break;
+     }
++    case GST_QUERY_BUFFERING:
++      gst_query_parse_buffering_range (query, &format, NULL, NULL, NULL);
++      if (format == GST_FORMAT_TIME)
++        res = gst_ts_demux_query_buffering_time (demux, query);
++      else
++        res = gst_pad_query_default (pad, parent, query);
++      break;
+     case GST_QUERY_SEGMENT:{
+       GstFormat format;
+       gint64 start, stop;
+diff --git a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+index 90151b1906..5cf2694dfe 100644
+--- a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
++++ b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+@@ -343,6 +343,240 @@ tsdemux_simple_pad_added (GstElement * tsdemux, GstPad * pad, GstHarness * h)
+   gst_harness_add_element_src_pad (h, pad);
+ }
+ 
++#define LIVE_QUERY_EMPTY_RANGES (1 << 0)
++#define LIVE_QUERY_TIME_RANGES (1 << 1)
++#define LIVE_QUERY_DISJOINT_RANGES (1 << 2)
++#define LIVE_QUERY_FIRST_PCR_AT_ZERO (1 << 3)
++#define LIVE_QUERY_NO_PCR (1 << 4)
++
++static GstPadProbeReturn
++tsdemux_live_query (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
++{
++  GstQuery *query = GST_PAD_PROBE_INFO_QUERY (info);
++  GstFormat format;
++  guint flags = GPOINTER_TO_UINT (user_data);
++
++  switch (GST_QUERY_TYPE (query)) {
++    case GST_QUERY_DURATION:
++      gst_query_parse_duration (query, &format, NULL);
++      if (format == GST_FORMAT_BYTES) {
++        /* An HTTP live stream has no total length. */
++        gst_query_set_duration (query, format, -1);
++        return GST_PAD_PROBE_HANDLED;
++      }
++      break;
++    case GST_QUERY_SEEKING:
++      gst_query_parse_seeking (query, &format, NULL, NULL, NULL);
++      if (format == GST_FORMAT_TIME) {
++        gst_query_set_seeking (query, format, FALSE, 0, -1);
++        return GST_PAD_PROBE_HANDLED;
++      }
++      break;
++    case GST_QUERY_BUFFERING:
++      gst_query_parse_buffering_range (query, &format, NULL, NULL, NULL);
++      if (format == GST_FORMAT_TIME && (flags & LIVE_QUERY_TIME_RANGES)) {
++        gst_query_set_buffering_range (query, format,
++            77 * GST_SECOND, 88 * GST_SECOND, -1);
++        gst_query_add_buffering_range (query, 77 * GST_SECOND, 88 * GST_SECOND);
++        return GST_PAD_PROBE_HANDLED;
++      }
++      if (format == GST_FORMAT_BYTES) {
++        gst_query_set_buffering_percent (query, FALSE, 100);
++        gst_query_set_buffering_stats (query, GST_BUFFERING_TIMESHIFT,
++            1000, 900, -1);
++        gst_query_set_buffering_range (query, format, 564, sizeof (aac_ts), -1);
++        if (flags & LIVE_QUERY_DISJOINT_RANGES) {
++          gst_query_set_buffering_range (query, format, 752, sizeof (aac_ts), -1);
++          gst_query_add_buffering_range (query, 564, 658);
++          gst_query_add_buffering_range (query, 752, sizeof (aac_ts));
++        } else if (!(flags & LIVE_QUERY_EMPTY_RANGES)) {
++          gst_query_add_buffering_range (query, 564, sizeof (aac_ts));
++        }
++        return GST_PAD_PROBE_HANDLED;
++      }
++      break;
++    default:
++      break;
++  }
++  return GST_PAD_PROBE_OK;
++}
++
++static GstHarness *
++tsdemux_live_harness_flags (guint flags)
++{
++  GstHarness *h = gst_harness_new_with_padnames ("tsdemux", "sink", NULL);
++  GstBuffer *buf;
++  GstSegment segment;
++
++  gst_harness_set_src_caps_str (h, "video/mpegts,systemstream=true");
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  gst_harness_push_event (h, gst_event_new_segment (&segment));
++  g_signal_connect (h->element, "pad-added",
++      G_CALLBACK (tsdemux_simple_pad_added), h);
++  gst_pad_add_probe (h->srcpad, GST_PAD_PROBE_TYPE_QUERY_UPSTREAM,
++      tsdemux_live_query, GUINT_TO_POINTER (flags), NULL);
++  if (flags & LIVE_QUERY_FIRST_PCR_AT_ZERO) {
++    guint8 *data = g_malloc (5 * PACKETSIZE);
++
++    memcpy (data, aac_ts + 2 * PACKETSIZE, PACKETSIZE);
++    memcpy (data + PACKETSIZE, aac_ts, 2 * PACKETSIZE);
++    memcpy (data + 3 * PACKETSIZE, aac_ts + 3 * PACKETSIZE, PACKETSIZE);
++    memset (data + 4 * PACKETSIZE, 0xff, PACKETSIZE);
++    data[4 * PACKETSIZE] = 0x47;
++    data[4 * PACKETSIZE + 1] = 0x1f;
++    data[4 * PACKETSIZE + 2] = 0xff;
++    data[4 * PACKETSIZE + 3] = 0x10;
++    buf = gst_buffer_new_wrapped (data, 5 * PACKETSIZE);
++  } else if (flags & LIVE_QUERY_NO_PCR) {
++    guint8 *data = g_memdup2 (aac_ts, sizeof (aac_ts));
++
++    data[2 * PACKETSIZE + 5] &= ~0x10;
++    data[4 * PACKETSIZE + 5] &= ~0x10;
++    buf = gst_buffer_new_wrapped (data, sizeof (aac_ts));
++  } else {
++    buf = gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY, (guint8 *) aac_ts,
++        sizeof (aac_ts), 0, sizeof (aac_ts), NULL, NULL);
++  }
++  GST_BUFFER_OFFSET (buf) = 0;
++  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
++  return h;
++}
++
++static GstHarness *
++tsdemux_live_harness (void)
++{
++  return tsdemux_live_harness_flags (0);
++}
++
++GST_START_TEST (test_tsdemux_live_unknown_duration)
++{
++  GstHarness *h = tsdemux_live_harness ();
++  gint64 duration = -1;
++
++  fail_if (gst_pad_peer_query_duration (h->sinkpad, GST_FORMAT_TIME, &duration));
++  gst_harness_teardown (h);
++}
++
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_live_buffering_time)
++{
++  GstHarness *h = tsdemux_live_harness ();
++  GstQuery *query = gst_query_new_buffering (GST_FORMAT_TIME);
++  gint64 start, stop, estimated;
++  GstBufferingMode mode;
++  gint avg_in, avg_out;
++  gint64 left;
++
++  fail_unless (gst_pad_peer_query (h->sinkpad, query));
++  gst_query_parse_buffering_range (query, NULL, &start, &stop, &estimated);
++  fail_unless (start > 0);
++  fail_unless (stop > start && stop < GST_SECOND);
++  fail_unless_equals_int64 (estimated, -1);
++  fail_unless_equals_int (gst_query_get_n_buffering_ranges (query), 1);
++  gst_query_parse_buffering_stats (query, &mode, &avg_in, &avg_out, &left);
++  fail_unless_equals_int (mode, GST_BUFFERING_TIMESHIFT);
++  fail_unless_equals_int (avg_in, 1000);
++  fail_unless_equals_int (avg_out, 900);
++  gst_query_unref (query);
++  gst_harness_teardown (h);
++}
++
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_live_seeking_window)
++{
++  GstHarness *h = tsdemux_live_harness ();
++  GstQuery *query = gst_query_new_seeking (GST_FORMAT_TIME);
++  gboolean seekable;
++  gint64 start, stop;
++
++  fail_unless (gst_pad_peer_query (h->sinkpad, query));
++  gst_query_parse_seeking (query, NULL, &seekable, &start, &stop);
++  fail_unless (seekable);
++  fail_unless (start > 0);
++  fail_unless (stop > start && stop < GST_SECOND);
++  gst_query_unref (query);
++  gst_harness_teardown (h);
++}
++
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_buffering_keeps_upstream_time_ranges)
++{
++  GstHarness *h = tsdemux_live_harness_flags (LIVE_QUERY_TIME_RANGES);
++  GstQuery *query = gst_query_new_buffering (GST_FORMAT_TIME);
++  gint64 start, stop;
++
++  fail_unless (gst_pad_peer_query (h->sinkpad, query));
++  gst_query_parse_buffering_range (query, NULL, &start, &stop, NULL);
++  fail_unless_equals_int64 (start, 77 * GST_SECOND);
++  fail_unless_equals_int64 (stop, 88 * GST_SECOND);
++  gst_query_unref (query);
++  gst_harness_teardown (h);
++}
++
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_buffering_keeps_disjoint_ranges)
++{
++  GstHarness *h = tsdemux_live_harness_flags (LIVE_QUERY_DISJOINT_RANGES);
++  GstQuery *query = gst_query_new_buffering (GST_FORMAT_TIME);
++  gint64 first_start, first_stop, next_start, next_stop, start, stop;
++
++  fail_unless (gst_pad_peer_query (h->sinkpad, query));
++  fail_unless_equals_int (gst_query_get_n_buffering_ranges (query), 2);
++  gst_query_parse_nth_buffering_range (query, 0, &first_start, &first_stop);
++  gst_query_parse_nth_buffering_range (query, 1, &next_start, &next_stop);
++  fail_unless (first_start > 0 && first_stop > first_start);
++  fail_unless (next_start > first_stop && next_stop > next_start);
++  gst_query_parse_buffering_range (query, NULL, &start, &stop, NULL);
++  fail_unless_equals_int64 (start, next_start);
++  fail_unless_equals_int64 (stop, next_stop);
++  gst_query_unref (query);
++  gst_harness_teardown (h);
++}
++
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_empty_ring_has_no_seeking_window)
++{
++  GstHarness *h = tsdemux_live_harness_flags (LIVE_QUERY_EMPTY_RANGES);
++  GstQuery *query = gst_query_new_buffering (GST_FORMAT_TIME);
++  gboolean seekable = TRUE;
++
++  fail_if (gst_pad_peer_query (h->sinkpad, query));
++  gst_query_unref (query);
++  query = gst_query_new_seeking (GST_FORMAT_TIME);
++  fail_unless (gst_pad_peer_query (h->sinkpad, query));
++  gst_query_parse_seeking (query, NULL, &seekable, NULL, NULL);
++  fail_if (seekable);
++  gst_query_unref (query);
++  gst_harness_teardown (h);
++}
++
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_initial_ring_has_no_time_window)
++{
++  guint flags[] = { LIVE_QUERY_FIRST_PCR_AT_ZERO, LIVE_QUERY_NO_PCR };
++  guint i;
++
++  for (i = 0; i < G_N_ELEMENTS (flags); i++) {
++    GstHarness *h = tsdemux_live_harness_flags (flags[i]);
++    GstQuery *query = gst_query_new_buffering (GST_FORMAT_TIME);
++    GstPad *peer = gst_pad_get_peer (h->sinkpad);
++
++    fail_unless (peer != NULL);
++    gst_object_unref (peer);
++    fail_if (gst_pad_peer_query (h->sinkpad, query));
++    gst_query_unref (query);
++    gst_harness_teardown (h);
++  }
++}
++
++GST_END_TEST;
++
+ GST_START_TEST (test_tsdemux_simple)
+ {
+   GstHarness *h = gst_harness_new_with_padnames ("tsdemux", "sink", NULL);
+@@ -527,6 +761,13 @@ mpegtsdemux_suite (void)
+   tc = tcase_create ("tsdemux");
+   suite_add_tcase (s, tc);
+   tcase_add_test (tc, test_tsdemux_simple);
++  tcase_add_test (tc, test_tsdemux_live_unknown_duration);
++  tcase_add_test (tc, test_tsdemux_live_buffering_time);
++  tcase_add_test (tc, test_tsdemux_live_seeking_window);
++  tcase_add_test (tc, test_tsdemux_buffering_keeps_upstream_time_ranges);
++  tcase_add_test (tc, test_tsdemux_buffering_keeps_disjoint_ranges);
++  tcase_add_test (tc, test_tsdemux_empty_ring_has_no_seeking_window);
++  tcase_add_test (tc, test_tsdemux_initial_ring_has_no_time_window);
+   tcase_add_test (tc, test_tsdemux_ignore_pcr_rollover);
+ 
+   return s;
+diff --git a/subprojects/gstreamer/plugins/elements/gstqueue2.c b/subprojects/gstreamer/plugins/elements/gstqueue2.c
+index 1fa62f9240..cb68f5f2a7 100644
+--- a/subprojects/gstreamer/plugins/elements/gstqueue2.c
++++ b/subprojects/gstreamer/plugins/elements/gstqueue2.c
+@@ -3408,7 +3408,7 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+         /* add ranges for download and ringbuffer buffering */
+         GstFormat format;
+         gint64 start, stop, range_start, range_stop;
+-        guint64 writing_pos;
++        guint64 writing_pos, retained_start;
+         gint64 estimated_total;
+         gint64 duration;
+         gboolean peer_res, is_eos;
+@@ -3419,6 +3419,11 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+           return FALSE;
+ 
+         writing_pos = queue->current->writing_pos;
++        retained_start = queue->current->offset;
++        if (QUEUE_IS_USING_RING_BUFFER (queue) &&
++            writing_pos > queue->ring_buffer_max_size)
++          retained_start = MAX (retained_start,
++              writing_pos - queue->ring_buffer_max_size);
+         is_eos = queue->is_eos;
+ 
+         if (is_eos) {
+@@ -3451,17 +3456,20 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+             if (!peer_res)
+               goto peer_failed;
+ 
+-            start = 0;
+             /* get our available data relative to the duration */
+-            if (duration != -1)
++            if (duration != -1) {
++              start = gst_util_uint64_scale (GST_FORMAT_PERCENT_MAX,
++                  retained_start, duration);
+               stop =
+                   gst_util_uint64_scale (GST_FORMAT_PERCENT_MAX, writing_pos,
+                   duration);
+-            else
++            } else {
++              start = 0;
+               stop = -1;
++            }
+             break;
+           case GST_FORMAT_BYTES:
+-            start = 0;
++            start = retained_start;
+             stop = writing_pos;
+             break;
+           default:
+@@ -3473,6 +3481,14 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+         /* fill out the buffered ranges */
+         for (queued_ranges = queue->ranges; queued_ranges;
+             queued_ranges = queued_ranges->next) {
++          guint64 retained_start = queued_ranges->offset;
++
++          /* The current range keeps its original source offset for ring I/O,
++           * but bytes more than one ring behind its writer are overwritten. */
++          if (QUEUE_IS_USING_RING_BUFFER (queue) &&
++              queued_ranges->writing_pos > queue->ring_buffer_max_size)
++            retained_start = MAX (retained_start,
++                queued_ranges->writing_pos - queue->ring_buffer_max_size);
+           switch (format) {
+             case GST_FORMAT_PERCENT:
+               if (duration == -1) {
+@@ -3482,13 +3498,13 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+               }
+               range_start =
+                   gst_util_uint64_scale (GST_FORMAT_PERCENT_MAX,
+-                  queued_ranges->offset, duration);
++                  retained_start, duration);
+               range_stop =
+                   gst_util_uint64_scale (GST_FORMAT_PERCENT_MAX,
+                   queued_ranges->writing_pos, duration);
+               break;
+             case GST_FORMAT_BYTES:
+-              range_start = queued_ranges->offset;
++              range_start = retained_start;
+               range_stop = queued_ranges->writing_pos;
+               break;
+             default:
+diff --git a/subprojects/gstreamer/tests/check/elements/queue2.c b/subprojects/gstreamer/tests/check/elements/queue2.c
+index ac0526d9cd..b843968263 100644
+--- a/subprojects/gstreamer/tests/check/elements/queue2.c
++++ b/subprojects/gstreamer/tests/check/elements/queue2.c
+@@ -512,6 +512,73 @@ GST_START_TEST (test_percent_overflow)
+ 
+ GST_END_TEST;
+ 
++GST_START_TEST (test_ring_buffer_query_excludes_overwritten_bytes)
++{
++  GstElement *queue2 = gst_element_factory_make ("queue2", NULL);
++  GstPad *sinkpad = gst_element_get_static_pad (queue2, "sink");
++  GstPad *srcpad = gst_element_get_static_pad (queue2, "src");
++  GstSegment segment;
++  guint i;
++
++  g_object_set (queue2, "ring-buffer-max-size", (guint64) 5120,
++      "max-size-bytes", (guint) 4096, "max-size-buffers", (guint) 0,
++      "max-size-time", (guint64) 0, NULL);
++  gst_pad_activate_mode (srcpad, GST_PAD_MODE_PULL, TRUE);
++  gst_element_set_state (queue2, GST_STATE_PLAYING);
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  gst_pad_send_event (sinkpad, gst_event_new_stream_start ("ring-window"));
++  gst_pad_send_event (sinkpad, gst_event_new_segment (&segment));
++
++  for (i = 0; i < 3; i++) {
++    GstBuffer *buffer = gst_buffer_new_allocate (NULL, 4096, NULL);
++    GstQuery *query;
++    gint64 start, stop;
++
++    gst_buffer_memset (buffer, 0, i + 1, 4096);
++    GST_BUFFER_OFFSET (buffer) = i * 4096;
++    fail_unless_equals_int (gst_pad_chain (sinkpad, buffer), GST_FLOW_OK);
++    query = gst_query_new_buffering (GST_FORMAT_BYTES);
++    fail_unless (gst_pad_query (srcpad, query));
++    fail_unless_equals_int (gst_query_get_n_buffering_ranges (query), 1);
++    gst_query_parse_nth_buffering_range (query, 0, &start, &stop);
++    fail_unless_equals_int64 (stop, (i + 1) * 4096);
++    fail_unless_equals_int64 (start, MAX ((gint64) 0, stop - 5120));
++    gst_query_parse_buffering_range (query, NULL, &start, &stop, NULL);
++    fail_unless_equals_int64 (stop, (i + 1) * 4096);
++    fail_unless_equals_int64 (start, MAX ((gint64) 0, stop - 5120));
++    gst_query_unref (query);
++    if (i == 2) {
++      gint64 expected = gst_util_uint64_scale (GST_FORMAT_PERCENT_MAX,
++          7168, 12288);
++
++      /* EOS supplies a finite byte duration for the percent query. */
++      fail_unless (gst_pad_send_event (sinkpad, gst_event_new_eos ()));
++      query = gst_query_new_buffering (GST_FORMAT_PERCENT);
++      fail_unless (gst_pad_query (srcpad, query));
++      gst_query_parse_buffering_range (query, NULL, &start, &stop, NULL);
++      fail_unless_equals_int64 (start, expected);
++      fail_unless_equals_int64 (stop, GST_FORMAT_PERCENT_MAX);
++      fail_unless_equals_int (gst_query_get_n_buffering_ranges (query), 1);
++      gst_query_parse_nth_buffering_range (query, 0, &start, &stop);
++      fail_unless_equals_int64 (start, expected);
++      fail_unless_equals_int64 (stop, GST_FORMAT_PERCENT_MAX);
++      gst_query_unref (query);
++    }
++    buffer = NULL;
++    fail_unless_equals_int (gst_pad_get_range (srcpad, i * 4096, 4096,
++            &buffer), GST_FLOW_OK);
++    fail_unless_equals_int (gst_buffer_get_size (buffer), 4096);
++    gst_buffer_unref (buffer);
++  }
++
++  gst_element_set_state (queue2, GST_STATE_NULL);
++  gst_object_unref (sinkpad);
++  gst_object_unref (srcpad);
++  gst_object_unref (queue2);
++}
++
++GST_END_TEST;
++
+ GST_START_TEST (test_small_ring_buffer)
+ {
+   GstElement *pipeline;
+@@ -938,6 +1005,7 @@ queue2_suite (void)
+   tcase_add_test (tc_chain, test_filled_read);
+   tcase_add_test (tc_chain, test_percent_overflow);
+   tcase_add_test (tc_chain, test_small_ring_buffer);
++  tcase_add_test (tc_chain, test_ring_buffer_query_excludes_overwritten_bytes);
+   tcase_add_test (tc_chain, test_bitrate_query);
+   tcase_add_test (tc_chain, test_ready_paused_buffering_message);
+   tcase_add_test (tc_chain, test_flush_on_error);
+-- 
+2.56.1
+
