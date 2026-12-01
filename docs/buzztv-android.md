@@ -518,8 +518,16 @@ The regressions include wrap/refetch content, overlapping eviction, rejected
 and synchronous seeks, pre-roll boundaries, soft/hard flushes, moving retention
 and incremental refill ahead of a requested target.
 
-A Pixel 4a run with the follow-up fixes proves actual backward MPEG-TS playback,
-Go Live and expired-pause recovery, with an 8 MiB ring. Final boundary-revision
-phone verification and whole-package ARM64/ARMv7 CI remain separate gates.
-Neither patch adds the mobile engine or its full storage/handover/reset matrix;
-app pins must change only after a new package has been built and verified.
+The final source passes on a Pixel 4a (Android 13, Impeller OpenGLES): actual
+backward MPEG-TS playback after wrap (138.558 s to 129.076 s, then forwards),
+Go Live, short-pause continuation and expired-pause recovery. The ring holds
+8,388,608 logical data bytes; the filesystem reports 8,396,800 allocated bytes
+on this phone. A second session starts from zero; disposal closes every ring
+descriptor and removes the files. Storage-pressure headroom must account for
+allocation overhead.
+
+The local phone build combines rebuilt demuxer/coreelements objects with the
+current prebuilt dependencies. Clean whole-package ARM64/ARMv7 CI remains a
+separate gate, running without release publication. Neither patch adds the
+mobile engine or its full storage/handover/reset matrix; app pins must change
+only after a new package has been built and verified.
