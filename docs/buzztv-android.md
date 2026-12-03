@@ -536,3 +536,41 @@ HLS rewind, Go Live and expired-pause recovery also pass.
 
 Neither patch adds the mobile engine or its full storage-pressure and screen
 integration matrix. App prebuilt pins and defaults remain unchanged.
+
+
+### 9. `0005-queue2-*.patch`: safe active retention budgets
+
+Positive active changes to `ring-buffer-max-size` now relocate retained bytes into
+new memory/file backing before swapping the store. Growth does not resurrect
+previously overwritten bytes; shrinking keeps the newest physical bytes and
+preserves valid logical offsets and disjoint source intervals. A failed allocation
+or file-copy/rename leaves the old capacity and store intact. Setting zero while
+active is rejected; changing backing kind requires teardown. File replacement is
+atomic on the same filesystem and keeps `temp-location` stable. Temporary peak
+storage/memory during relocation includes both old and staged backing stores.
+Callers must read the resulting size to distinguish success from a rejected resize.
+
+The private readable `ring-buffer-resizable` capability distinguishes this from
+older queue2 builds whose size property changes the modulus without relocating
+bytes. Mobile/TV callers must check it before resizing an active ring. Reader and
+writer geometry is refreshed after lock-releasing waits/callbacks. Buffering queries
+snapshot range values and statistics under the queue lock, then query upstream
+without holding that lock or retaining live range pointers.
+
+Host queue2 checks: 21 pass, including grow/shrink for memory and files, exact
+shrunk file size, failed staging, active-disable safety, disjoint refetch ranges,
+reentrant query/resize, and blocked reader/writer continuation. The two original
+resize checks failed before the fix (overwritten range start0 rather than1024);
+the query regression failed with a mixed old/new range snapshot. Removing the
+reader refresh makes its regression return incorrect bytes. All21 checks also
+pass with AddressSanitizer and UndefinedBehaviorSanitizer. The changed queue2 C
+object compiles for Android ARM64 and ARMv7 against the existing SDK. Full SDK
+package CI and mobile runtime budget integration are separate pending checks.
+
+The next archive version is `1.28.9.2`; existing archives and app SDK pins remain
+unchanged until package/runtime acceptance. This remains a BuzzTV-only patch on
+the generated `buzztv-1.28` source branch, without an upstream contribution.
+
+The complete five-patch series also applies cleanly to the freshly fetched upstream
+1.28 tip `a91551efa784e319ba75d587a54d4955f65dad22`; both changed source/test
+files match the host-tested versions byte for byte.
