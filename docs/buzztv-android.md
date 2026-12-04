@@ -567,10 +567,68 @@ pass with AddressSanitizer and UndefinedBehaviorSanitizer. The changed queue2 C
 object compiles for Android ARM64 and ARMv7 against the existing SDK. Full SDK
 package CI and mobile runtime budget integration are separate pending checks.
 
-The next archive version is `1.28.9.2`; existing archives and app SDK pins remain
+That five-patch series uses archive version `1.28.9.2`; app SDK pins remain
 unchanged until package/runtime acceptance. This remains a BuzzTV-only patch on
 the generated `buzztv-1.28` source branch, without an upstream contribution.
 
 The complete five-patch series also applies cleanly to the freshly fetched upstream
 1.28 tip `a91551efa784e319ba75d587a54d4955f65dad22`; both changed source/test
 files match the host-tested versions byte for byte.
+
+
+### 10. `0006-mpegtsdemux-*.patch`: retained KEY_UNIT preroll
+
+A retained byte floor can cut away the normal decoder preroll. Feeding the
+remaining delta frames into MediaCodec can exhaust its input buffers before the
+next IDR. Scanning one stream while outputting another can also fill a bounded
+branch queue before every selected video stream has a sync point.
+
+The pull-mode TIMESHIFT KEY_UNIT path now discovers an IDR for each H.264 stream
+without output, bounded by the captured retained byte window. It then revalidates
+transport-byte coverage and replays from the earliest required PES. Already
+expired, discarded pre-RAP bytes are not needed. A missing sync point or an
+expired required prefix fails without waiting past the captured window. Ordinary
+non-ring seeks and the existing ACCURATE path keep their behavior.
+
+Replay preserves the complete PES, including any leading delta AUs. Removing
+those AUs would assign their timestamp to the later IDR and alter parser-derived
+DTS. MediaCodec instead waits for a framed sync point before accepting decoder
+input. No synthetic GAP is used: a seek while paused must preroll a real new
+picture. Hard flush clears discovery/replay state and the replay phase retires
+its per-stream gates after all RAP PESs have been reached.
+
+Validation on 2026-12-04:
+
+- The host mpegtsdemux suite passes 30 checks. New regressions cover retained
+  KEY_UNIT preroll, absent repeated SPS/PPS, staggered video GOPs with decoded
+  100 ms queues, missing/expired sync data, hard flush during discovery and after
+  replay, and multi-AU timestamp/paused-preview parity against uninterrupted
+  playback. Restoring the previous flush state makes both flush tests stall;
+  restoring PES trimming makes the timing and paused-preview tests fail.
+- Changed demux and Android MediaCodec plugin archives compile for ARM64 and
+  ARMv7 using NDK 28.2.13676358. The multi-AU differential uses a one-second
+  queue allowance, matching the player's real audio branch, with a 1 MiB
+  per-queue byte limit; it does not claim a strict 100 ms interleave guarantee.
+- A clean candidate was linked into the actual mobile verification APK and run
+  under ARM64 translation on an Android 35 Pixel 6 emulator. Baseline rewind and
+  post-grow/shrink/read-ahead-limit near-floor rewind both resumed with advancing
+  positions. Go Live sustained playback within about 2.6 seconds of the retained
+  edge. A paused rewind changed the video-area pixels, then stayed pixel-identical
+  and position-stable until Play. Public disposal left no ring file descriptors
+  or scratch cache files. The trial APK SHA256 was
+  `5bb27499d460650f3381da362bda38d0e54831b9beffc594f2f2c96a80ba12b2`.
+- A read-only native review found no remaining actionable issues. Diagnostic
+  ERROR markers and forced DEBUG thresholds were removed before the final trial.
+
+The six patches apply on upstream 1.28 tip
+`ee6c720b4ff4142248ba86423db47e8462d975d0`, producing the local private
+`buzztv-1.28` head `1d33d6e` (the changed demux/MediaCodec files are byte-identical
+to the tested candidate before that upstream refresh). The next archive version
+is `1.28.9.3`; full SDK CI and playback with that complete archive are separate
+checks. The trial linked patched archives into an isolated 1.28.9.2 SDK.
+
+This is native mobile-host evidence, not production GStreamer adapter parity,
+real-phone acceptance, audible-audio acceptance (the emulator ran without audio),
+iOS acceptance or completion of the full retained-buffer matrix. Existing app
+SDK pins and media_kit defaults remain unchanged. No upstream post or push is
+part of this BuzzTV-only patch.
