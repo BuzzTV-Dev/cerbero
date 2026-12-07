@@ -694,3 +694,23 @@ APK SHA25622af5b1bef2806303eacfa6df0dd9a8a79f74781faa228e7ce050fab1447ae69.
 This no-audio emulator does not establish audible or full production/iOS acceptance. The busy physical
 phone is not used for these tests. App SDK pins and engine defaults remain unchanged; no release publishing
 or upstream contribution is included.
+
+
+## 13. Explicit adaptive request headers (trial1.28.9.5)
+
+Patch0009 adds an explicit `extra-headers` GstStructure property to adaptivedemux2.
+The download helper copies it under its transfer lock and applies it to its HTTP
+requests. Replacing/clearing the map removes previous explicit values; inherited
+User-Agent is replaced rather than duplicated. Non-string and CR/LF values are
+ignored at this native property boundary. The application must validate its inputs
+and report malformed requests before playback. Automatic resource-specific Host
+and Range headers are not copied from an unrelated upstream request.
+
+The property test fails on the previous plugin. The real local-server helper test
+checks master/variant/refresh/segment/key-style requests, replacement, clearing and
+single-agent behavior; removing only header application makes it fail. Restoring
+it passes2header checks and27HLS parser checks. Both Android ABI archives compile,
+and read-only review finds no actionable issue. These are helper/API checks, not
+full HLS playback or production-adapter acceptance. App controller/FFI and rewind
+proxy wiring are still separate prerequisites. No app SDK pin or engine default
+changes, release tag, release publication or upstream post is included.
