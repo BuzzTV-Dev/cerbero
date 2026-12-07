@@ -1,0 +1,51 @@
+"""Host-independent guards for the iOS dynamic framework linker."""
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+spec = importlib.util.spec_from_file_location('ios_framework', Path(__file__).with_name('build-ios-framework.py'))
+framework = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(framework)
+
+
+class FrameworkBoundaryTests(unittest.TestCase):
+    def test_dependency_closure_force_loads_only_sdk_archives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory)
+            (prefix / 'lib/gstreamer-1.0').mkdir(parents=True)
+            plugin = prefix / 'lib/gstreamer-1.0/libgstapp.a'
+            core = prefix / 'lib/libgstreamer-1.0.a'
+            plugin.touch()
+            core.touch()
+            archives, options = framework.link_inputs([
+                '-L' + str(plugin.parent), '-lgstapp', '-L' + str(core.parent),
+                '-lgstreamer-1.0', '-lgstapp', '-Wl,-export_dynamic', '-lm', '-framework', 'CoreMedia',
+            ], prefix)
+            self.assertEqual(archives, [plugin, core])
+            self.assertEqual(options, ['-lm', '-framework', 'CoreMedia'])
+            with self.assertRaisesRegex(ValueError, 'outside the SDK'):
+                framework.link_inputs(['-L/opt/homebrew/lib', '-lssl'], prefix)
+            with self.assertRaisesRegex(ValueError, 'Missing SDK archive'):
+                framework.link_inputs(['-lssl'], prefix)
+
+    def test_private_externs_are_not_proposed_as_public_api(self):
+        output = """
+visibility.o:
+0000000000000008 (__TEXT,__text) private external _gst_private_fixture
+0000000000000000 (__TEXT,__text) external _gst_public_fixture
+                 (undefined) external _gst_missing_fixture
+0000000000000000 (__TEXT,__text) non-external _gst_local_fixture
+"""
+        self.assertEqual(framework.public_symbols(output), ['_gst_public_fixture'])
+
+    def test_export_filter_hides_codec_and_plugin_implementation_symbols(self):
+        symbols = ['_gst_init', '_gst_buffer_new', '_g_object_unref', '_glib_major_version',
+                   '_buzztv_gst_register_static_plugins', '_avcodec_open2', '_ff_h264_decoder',
+                   '_gst_plugin_app_get_desc', '_gst_plugin_app_register',
+                   '__gst_plugin_private', '__g_internal_helper', '__ZN3foo3barEv']
+        self.assertEqual(framework.api_exports(symbols), sorted(symbols[:5]))
+
+
+if __name__ == '__main__':
+    unittest.main()
