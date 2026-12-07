@@ -632,3 +632,55 @@ real-phone acceptance, audible-audio acceptance (the emulator ran without audio)
 iOS acceptance or completion of the full retained-buffer matrix. Existing app
 SDK pins and media_kit defaults remain unchanged. No upstream post or push is
 part of this BuzzTV-only patch.
+
+
+## 11. Bounded backward discovery for retained live-edge seeks
+
+Patch0007 handles a retained window whose latest video RAPs precede the initial
+2.5-second seek lookback. Discovery retries progressively earlier retained
+bytes, with geometrically increasing spans and a freshly checked floor. Its
+captured end remains fixed. Soft stream/packetizer resets retain PCR and codec
+configuration; full-PES replay and its prefix validation remain unchanged.
+Already-fatal discovery/replay failures now post specific bus errors instead
+of leaving only the base demuxer's generic flow error.
+
+A decoded staggered-video regression keeps the first80% of the existing10-second
+fixture and seeks1ms before its retained end. It fails before this patch and
+passes afterward. All31 host demux checks pass, including the existing bounded
+missing-RAP, prefix-expiry, hard-flush and multi-AU timing/paused-preroll cases.
+The candidate compiles and links for Android ARM64 and ARMv7. Independent source
+review reports no actionable finding.
+
+The complete1.28.9.3 SDK passed initial phone checks, but intermittent repeated
+Go Live failed before any rate change. Patch0007 alone still reproduced it.
+The following patch addresses the distinct offset conversion failure.
+
+## 12. Retained time-to-byte seek mapping
+
+Patch0008 converts a target inside an advertised retained interval through the
+same forward PCR model used for BUFFERING. It searches only that interval, keeps
+preroll above its floor and below its exclusive end, and preserves ordinary file
+and ahead-of-cache refetch estimates. Fatal read, discovery-boundary and expired
+accurate-seek failures include specific bus diagnostics.
+
+On Pixel4a/Android13, diagnostics captured a failed Go Live requesting byte
+274,719,296 when the live fixture had produced about19MB. The independent inverse
+PCR estimate can extrapolate beyond the actual retained ring. A deterministic
+sparse-PCR-index regression reproduces an out-of-file estimate without this
+mapping and passes with it. Its oracle checks an in-range transport read; real
+fixture tests separately verify decoded RAPs and timestamps. All32 host demux
+checks pass after rebuilding both the test and the dynamic demux plugin. Merely
+building the test executable does not rebuild that separately loaded plugin.
+
+Both modified Android ABI archives compile. An isolated mobile-host APK using
+the full1.28.9.3 SDK plus these demux changes passes ring wrap, active resizing,
+read-ahead controls, near-floor rewind,20 rewind/Go Live cycles, sustained Go Live
+and paused preview on the Pixel4a. The paused picture changes (mean13.291) and
+then remains pixel-identical and position-stable until Play. Independent source
+review reports no actionable finding. This is prototype evidence; it does not
+complete the production adapter, full rewind matrix, iOS or audible acceptance.
+
+All eight patches target generated buzztv-1.28 on upstream1.28 revision
+790ba4b68ce7db4f3e9385c3001f6198328eb9d9. Trial1.28.9.4 full-package CI is
+pending. App SDK pins and engine defaults remain unchanged; no release publishing
+or upstream contribution is included.
