@@ -22,7 +22,7 @@ class FrameworkBoundaryTests(unittest.TestCase):
                 '-L' + str(plugin.parent), '-lgstapp', '-L' + str(core.parent),
                 '-lgstreamer-1.0', '-lgstapp', '-Wl,-export_dynamic', '-lm', '-framework', 'CoreMedia',
             ], prefix)
-            self.assertEqual(archives, [plugin, core])
+            self.assertEqual(archives, [plugin.resolve(), core.resolve()])
             self.assertEqual(options, ['-lm', '-framework', 'CoreMedia'])
             with self.assertRaisesRegex(ValueError, 'outside the SDK'):
                 framework.link_inputs(['-L/opt/homebrew/lib', '-lssl'], prefix)
