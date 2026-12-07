@@ -714,3 +714,25 @@ and read-only review finds no actionable issue. These are helper/API checks, not
 full HLS playback or production-adapter acceptance. App controller/FFI and rewind
 proxy wiring are still separate prerequisites. No app SDK pin or engine default
 changes, release tag, release publication or upstream post is included.
+
+
+## 14. Explicit cookies versus the automatic jar (trial1.28.9.6)
+
+Actual encrypted HLS playback found an additional distinction: libsoup can
+replace a manually appended Cookie with its automatic jar. A key on a different
+host name then lost the caller's explicit Cookie. Patch0010 disables the jar on
+that message only when a validated explicit Cookie is applied, following
+souphttpsrc's dedicated cookies-property behavior. Clearing the override leaves
+subsequent requests free to use their normal jar again.
+
+The expanded local-server helper regression seeds sid=inherited, then requires
+sid=explicit, sid=next and the inherited value after clear. It fails without this
+fix and passes with it. Native playback with the candidate controller/FFI source
+passes four opens of the same encrypted HLS URL, including replaced/empty headers
+and blank-agent fallback. Master, refreshed media playlists, TS segments and AES
+keys on localhost versus127.0.0.1 all carry the current values, and playback
+advances. Both Android archives compile and read-only review finds no actionable
+Cookie delta. These host checks do not replace Android emulator/full-package or
+iOS acceptance. Trial195 run47879790117 was cancelled after the confirmed gap;
+trial196 supersedes it, with release publishing disabled. App pins/defaults stay
+unchanged and task3.5 still includes other pending settings/control obligations.
