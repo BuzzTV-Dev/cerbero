@@ -16,7 +16,7 @@ hlsdemux2, osxaudiosink, appsink, tsdemux, private headers/ring properties and a
 
 CI assembles a real XCFramework with xcodebuild, uploads a zip plus SHA256 and receipts, and publishes a release
 only when explicitly requested or on an ios-* tag. A development branch push does not publish a release.
-The workflow uses macos-15, currently an arm64 standard hosted runner, and asserts host architecture.
+SDK cross-builds and bundle assembly use macos-15-intel. The separate runtime probe uses macos-15 (arm64); publication requires both assembly and that probe. Candidate zip artifacts can be inspected before scarce arm64 capacity becomes available.
 See https://docs.github.com/en/actions/reference/runners/github-hosted-runners .
 
 Before the first SDK run, three host packaging guards pass. A real Mac iOS Simulator miniature archive/link
@@ -24,3 +24,9 @@ reproduces the hidden-symbol problem with nm -gU and proves the corrected visibi
 public fixture. Independent source review has no remaining actionable finding. This is packaging support,
 not SDK, simulator playback, device, PiP, legal or production-adapter acceptance. Full builds and artifact
 verification remain pending. Mobile pins, engine defaults and native feature-report gates are unchanged.
+
+
+Two attempts at run47893186854 never acquired hosted arm64 runners: runner_id0, no build steps, with GitHub
+annotations citing macOS arm64 capacity constraints. This is infrastructure failure, not a source/build result.
+Builds now cross-compile both arm64 slices on Intel Xcode runners. The runtime probe remains an arm64 job, and
+release publication still depends on it. The candidate artifact does not imply simulator runtime acceptance.

@@ -30,6 +30,7 @@ def verify(framework, receipt):
             (work / 'Frameworks').mkdir()
             staged = work / 'Frameworks' / framework.name
             shutil.copytree(framework, staged)
+            (staged / "BuzztvGStreamer").chmod(0o755)
             source = work / 'probe.c'
             source.write_text(r'''
 #include <BuzztvGStreamer/BuzztvGStreamer.h>
