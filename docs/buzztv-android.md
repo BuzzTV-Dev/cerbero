@@ -681,6 +681,16 @@ review reports no actionable finding. This is prototype evidence; it does not
 complete the production adapter, full rewind matrix, iOS or audible acceptance.
 
 All eight patches target generated buzztv-1.28 on upstream1.28 revision
-790ba4b68ce7db4f3e9385c3001f6198328eb9d9. Trial1.28.9.4 full-package CI is
-pending. App SDK pins and engine defaults remain unchanged; no release publishing
+790ba4b68ce7db4f3e9385c3001f6198328eb9d9. Trial1.28.9.4 full-package [CI47855839197](https://github.com/BuzzTV-Dev/cerbero/actions/runs/47855839197)
+passes both ABIs and universal assembly with release publishing skipped. The downloaded ZIP matches
+SHA2562d2a98f6e48ec3b1fd5805b3708b8041d1c29628448f1505a39fdbc4fd316fb5, and its archive matches
+SHA2562452db4cdfdbcfea5bd777239e82335a30885571df66f35cc1debe731e8f6f37. Both trimmed ABI libraries link.
+The actual merged mobile-host APK, using the unmodified complete archive, passes ring wrap,
+resize/read-ahead, near-floor rewind,20 rewind/Go Live cycles, sustained Go Live and paused preview on
+a task-owned API35 Android phone emulator with ARM64 translation. An inspected crop inside the video
+changes after paused rewind (mean8.201), then stays pixel-identical and position-stable until Play.
+The APK matches the standalone ARM64 link and SDK CA; all four staged Java files match the SDK.
+APK SHA25622af5b1bef2806303eacfa6df0dd9a8a79f74781faa228e7ce050fab1447ae69.
+This no-audio emulator does not establish audible or full production/iOS acceptance. The busy physical
+phone is not used for these tests. App SDK pins and engine defaults remain unchanged; no release publishing
 or upstream contribution is included.
