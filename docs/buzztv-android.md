@@ -864,3 +864,52 @@ versions. zvbi already prepends the host autoreconf directory for its complete
 host autotools chain. The dependency list is unchanged. The three packaging
 host guards and YAML parsing pass; full native SDK/runtime proof requires the
 replacement CI run. Raw recipe logs are retained in the support checkpoint.
+
+
+## 19. Timestamped VOD Buffer Time (trial 1.28.9.11)
+
+Patch0015 adds private decodebin3/multiqueue media-time read-ahead and one
+compressed byte-admission budget shared across streams. Time uses actual
+segment timestamps, including rate conversion, and survives native interleave
+updates. Decoder/interleave reserves remain a lower bound. Budget exhaustion
+is a valid shorter refill; an oversized compressed packet fails visibly.
+Credits return on pop, flush, rejected pushes, pad release and teardown.
+
+The host acknowledges actual root-pipeline preroll with the generation-stamped
+`buzztv-preroll-state` property. A completed paused cache can wait indefinitely;
+incomplete budget-blocked preroll has a bounded deadline. Real flushes and
+READY/PAUSED transitions retire old acknowledgements. Late unused pads do not.
+No streaming callback queries pipeline state or inverts the admission locks.
+
+Inherited BaseSrc `buzztv-max-blocksize` bounds opt-in HTTP/file CPU staging,
+including when downstream proposes an oversized allocation pool. Zero preserves
+native pool/allocator behavior. The host reserves two64KiB source chunks outside
+the compressed budget. This is a cache admission bound, not a total-RSS promise;
+decoder frames and in-flight upstream/demux working packets are separate.
+Adaptive VOD downloaders own their requested fragment horizon; the host clears
+the decodebin time request on handover. None/Off/live retain existing behavior.
+
+Host verification passes multiqueue, BaseSrc, filesrc, decodebin and local Soup
+suites (external Internet ICY test excluded). Real progressive fast/tail-index
+MP4, MKV, MPEG-TS, chunked VBR TS and multi-audio/sparse-subtitle MKV tests pass
+1/8seconds, byte-ceiling, paused position, seek/rate/resume and cleanup checks.
+Tail MP4 exercises actual HTTP ranges. The public KEY_UNIT TS seek lands at
+28.1seconds for a30-second request; the test records this and verifies resumed
+playback, not frame-accurate seeking. HLS origin counts change by seven one-second
+fragments for1vs8seconds, on top of required native reserve; Off/inherited differ
+by at most one dispatched fragment. Source bitrate queries are disabled for the
+explicit progressive policy, including the unknown-length chunked VBR fixture.
+
+The full Rust suite passes372tests on private and stock SDKs; required workspace
+Clippy,60Dart controller/harness tests and affected analysis pass. Optional
+strict all-target Clippy still reports pre-existing test/example lint findings.
+Two independent source reviews have no remaining actionable findings. Clean
+application of15patches on upstream75048ece yields tree
+`3f507dadaf3942968e7059d9256f2e699624398b`, matching private buzztv-1.28
+`b2440d913b75dbfbf5bcbf8b9168ee4d11d551cc`.
+
+Android assembly rejects missing facade, multiqueue or BaseSrc capabilities in
+either ABI. Trial SDK/emulator acceptance is separate and pending. Production
+app pins/defaults and the parent mobile gitlink remain unchanged; mobile native
+settings/adapter and full platform acceptance tasks remain open. No phone or TV
+was used for these checks.

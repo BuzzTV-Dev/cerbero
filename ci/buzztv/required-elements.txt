@@ -6,3 +6,10 @@
 androidmedia aaudiosink
 androidmedia audiotracksink
 playback buzztv-software-video-decode
+coreelements buzztv-readahead-time
+coreelements buzztv-buffer-max-bytes
+coreelements buzztv-preroll-state
+playback buzztv-readahead-time
+playback buzztv-buffer-max-bytes
+playback buzztv-interleave-timeout
+playback buzztv-preroll-state

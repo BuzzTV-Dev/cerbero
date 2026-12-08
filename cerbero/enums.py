@@ -22,7 +22,7 @@ from cerbero.errors import FatalError
 
 
 # Safest place to define this since this file imports very few modules
-CERBERO_VERSION = '1.28.9.10'
+CERBERO_VERSION = '1.28.9.11'
 
 
 if sys.version_info >= (3, 11) and 'CI' in os.environ:
