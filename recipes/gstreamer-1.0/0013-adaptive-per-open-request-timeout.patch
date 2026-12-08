@@ -1,0 +1,259 @@
+From 5bebda2a963d207a3ff94c6d7a65c3d340ce0e33 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Tue, 8 Dec 2026 17:52:14 +0200
+Subject: [PATCH] adaptivedemux2: honor per-open request inactivity timeouts
+
+---
+ .../ext/adaptivedemux2/downloadhelper.c       | 26 ++++-
+ .../ext/adaptivedemux2/downloadhelper.h       |  4 +
+ .../ext/adaptivedemux2/gstadaptivedemux.c     | 19 ++++
+ .../check/elements/adaptive_http_headers.c    | 95 +++++++++++++++++++
+ 4 files changed, 141 insertions(+), 3 deletions(-)
+
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
+index d0e9a71..28b1621 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
+@@ -817,9 +817,9 @@ downloadhelper_new (GstAdaptiveDemuxClock * clock)
+    * when the session is created, so we need to ensure it matches here. */
+   g_main_context_push_thread_default (dh->transfer_context);
+ 
+-  /* Set 10 second timeout. Any longer is likely
+-   * an attempt to reuse an already closed connection */
+-  dh->session = _soup_session_new_with_options ("timeout", 10, NULL);
++  /* Keep the established default unless the host overrides its inactivity policy. */
++  dh->session = _soup_session_new_with_options ("timeout",
++      DOWNLOADHELPER_DEFAULT_REQUEST_TIMEOUT, NULL);
+ 
+   /* Add cookie jar feature to let libsoup handle cookies automatically */
+   _soup_session_add_feature_by_type (dh->session, _soup_cookie_jar_get_type ());
+@@ -923,6 +923,26 @@ downloadhelper_set_user_agent (DownloadHelper * dh, const gchar * user_agent)
+   g_mutex_unlock (&dh->transfer_lock);
+ }
+ 
++/* Set before this open's downloads begin. Zero disables libsoup's timeout. */
++void
++downloadhelper_set_request_timeout (DownloadHelper * dh, guint seconds)
++{
++  g_mutex_lock (&dh->transfer_lock);
++  g_object_set (dh->session, "timeout", seconds, NULL);
++  g_mutex_unlock (&dh->transfer_lock);
++}
++
++guint
++downloadhelper_get_request_timeout (DownloadHelper * dh)
++{
++  guint seconds;
++
++  g_mutex_lock (&dh->transfer_lock);
++  g_object_get (dh->session, "timeout", &seconds, NULL);
++  g_mutex_unlock (&dh->transfer_lock);
++  return seconds;
++}
++
+ /* Explicit host headers only: never copy automatic Host/Range headers from an
+  * upstream request for a different resource. Each open owns its own copy. */
+ void
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.h b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.h
+index 7c51f8c..2f59ad0 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.h
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.h
+@@ -28,6 +28,8 @@
+ #define __DOWNLOADHELPER_H__
+ 
+ G_BEGIN_DECLS typedef struct DownloadHelper DownloadHelper;
++
++#define DOWNLOADHELPER_DEFAULT_REQUEST_TIMEOUT 10
+ typedef enum DownloadFlags DownloadFlags;
+ 
+ #define HTTP_STATUS_IS_SUCCESSFUL(s) ((s) >= 200 && (s) < 300)
+@@ -54,6 +56,8 @@ void downloadhelper_free (DownloadHelper * dh);
+ void downloadhelper_set_allow_file_uris (DownloadHelper * dh, gboolean allow);
+ void downloadhelper_set_referer (DownloadHelper * dh, const gchar *referer);
+ void downloadhelper_set_user_agent (DownloadHelper * dh, const gchar *user_agent);
++void downloadhelper_set_request_timeout (DownloadHelper * dh, guint seconds);
++guint downloadhelper_get_request_timeout (DownloadHelper * dh);
+ void downloadhelper_set_extra_headers (DownloadHelper * dh,
+     const GstStructure * headers);
+ GstStructure *downloadhelper_get_extra_headers (DownloadHelper * dh);
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
+index 31530f2..5d5fc0c 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
+@@ -152,6 +152,7 @@ enum
+   PROP_CURRENT_LEVEL_TIME_VIDEO,
+   PROP_CURRENT_LEVEL_TIME_AUDIO,
+   PROP_EXTRA_HEADERS,
++  PROP_REQUEST_TIMEOUT,
+   PROP_LAST
+ };
+ 
+@@ -294,6 +295,12 @@ gst_adaptive_demux_set_property (GObject * object, guint prop_id,
+ 
+   /* The helper owns and locks these separately. Avoid nesting its transfer
+    * lock beneath the demux's object lock. */
++  if (prop_id == PROP_REQUEST_TIMEOUT) {
++    downloadhelper_set_request_timeout (demux->download_helper,
++        g_value_get_uint (value));
++    return;
++  }
++
+   if (prop_id == PROP_EXTRA_HEADERS) {
+     downloadhelper_set_extra_headers (demux->download_helper,
+         g_value_get_boxed (value));
+@@ -362,6 +369,12 @@ gst_adaptive_demux_get_property (GObject * object, guint prop_id,
+ {
+   GstAdaptiveDemux *demux = GST_ADAPTIVE_DEMUX (object);
+ 
++  if (prop_id == PROP_REQUEST_TIMEOUT) {
++    g_value_set_uint (value,
++        downloadhelper_get_request_timeout (demux->download_helper));
++    return;
++  }
++
+   if (prop_id == PROP_EXTRA_HEADERS) {
+     g_value_take_boxed (value,
+         downloadhelper_get_extra_headers (demux->download_helper));
+@@ -450,6 +463,12 @@ gst_adaptive_demux_class_init (GstAdaptiveDemuxClass * klass)
+   gobject_class->get_property = gst_adaptive_demux_get_property;
+   gobject_class->finalize = gst_adaptive_demux_finalize;
+ 
++  g_object_class_install_property (gobject_class, PROP_REQUEST_TIMEOUT,
++      g_param_spec_uint ("request-timeout", "Request timeout",
++          "Network inactivity timeout in seconds (0 disables)", 0, G_MAXUINT,
++          DOWNLOADHELPER_DEFAULT_REQUEST_TIMEOUT,
++          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
++
+   g_object_class_install_property (gobject_class, PROP_EXTRA_HEADERS,
+       g_param_spec_boxed ("extra-headers", "Extra request headers",
+           "Explicit string-valued HTTP headers for adaptive child requests",
+diff --git a/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c b/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c
+index ae6cd73..0f6dc31 100644
+--- a/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c
++++ b/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c
+@@ -13,6 +13,7 @@ typedef struct
+   GSocketListener *listener;
+   GCancellable *cancel;
+   GPtrArray *requests;
++  guint delay_us;
+ } HeaderServer;
+ 
+ static gpointer
+@@ -43,6 +44,8 @@ record_requests (gpointer data)
+         break;
+     }
+     g_ptr_array_add (server->requests, g_string_free (request, FALSE));
++    if (server->delay_us)
++      g_usleep (server->delay_us);
+     g_output_stream_write_all (g_io_stream_get_output_stream
+         (G_IO_STREAM (connection)), response, sizeof (response) - 1, NULL,
+         server->cancel, NULL);
+@@ -205,6 +208,95 @@ GST_START_TEST (test_explicit_headers_are_owned_replaced_and_cleared)
+ }
+ GST_END_TEST;
+ 
++GST_START_TEST (test_explicit_request_timeout_replaces_the_default)
++{
++  const gchar *factories[] = { "hlsdemux2", "dashdemux2" };
++  const guint timeouts[] = { 0, 1, 7, 10 };
++  guint i, j;
++
++  for (i = 0; i < G_N_ELEMENTS (factories); i++) {
++    GstElement *demux = gst_element_factory_make (factories[i], NULL);
++    guint timeout = 0;
++
++    fail_unless (demux != NULL);
++    fail_unless (g_object_class_find_property (G_OBJECT_GET_CLASS (demux),
++            "request-timeout") != NULL,
++        "adaptive requests need the per-open network timeout");
++    g_object_get (demux, "request-timeout", &timeout, NULL);
++    fail_unless_equals_int (timeout, 10);
++    for (j = 0; j < G_N_ELEMENTS (timeouts); j++) {
++      g_object_set (demux, "request-timeout", timeouts[j], NULL);
++      g_object_get (demux, "request-timeout", &timeout, NULL);
++      fail_unless_equals_int (timeout, timeouts[j]);
++    }
++    gst_object_unref (demux);
++  }
++}
++GST_END_TEST;
++
++GST_START_TEST (test_request_timeout_limits_real_stalls_and_can_be_disabled)
++{
++  const guint timeouts[] = { 1, 0 };
++  guint i;
++
++  GST_DEBUG_CATEGORY_INIT (adaptivedemux2_debug, "adaptive-timeout-test", 0,
++      "Adaptive timeout request regression");
++  fail_unless (gst_soup_load_library ());
++  for (i = 0; i < G_N_ELEMENTS (timeouts); i++) {
++    HeaderServer server = { 0 };
++    GstAdaptiveDemuxClock *clock;
++    DownloadHelper *helper;
++    GInetAddress *loopback;
++    GSocketAddress *bind_address, *effective;
++    GThread *thread;
++    DownloadRequest *request;
++    GError *error = NULL;
++    gchar *uri;
++
++    server.listener = g_socket_listener_new ();
++    server.cancel = g_cancellable_new ();
++    server.requests = g_ptr_array_new_with_free_func (g_free);
++    server.delay_us = 3 * G_USEC_PER_SEC;
++    loopback = g_inet_address_new_loopback (G_SOCKET_FAMILY_IPV4);
++    bind_address = g_inet_socket_address_new (loopback, 0);
++    fail_unless (g_socket_listener_add_address (server.listener, bind_address,
++            G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL, &effective,
++            NULL));
++    uri = g_strdup_printf ("http://127.0.0.1:%u/stalled",
++        g_inet_socket_address_get_port (G_INET_SOCKET_ADDRESS (effective)));
++    g_object_unref (effective);
++    g_object_unref (bind_address);
++    g_object_unref (loopback);
++    thread = g_thread_new ("timeout-origin", record_requests, &server);
++    clock = gst_adaptive_demux_clock_new ();
++    helper = downloadhelper_new (clock);
++    downloadhelper_set_request_timeout (helper, timeouts[i]);
++    downloadhelper_start (helper);
++    request = downloadhelper_fetch_uri (helper, uri, NULL,
++        DOWNLOAD_FLAG_NONE, &error);
++    if (timeouts[i] == 0) {
++      fail_unless (error == NULL && request != NULL);
++      fail_unless_equals_int (request->status_code, 200);
++    } else {
++      fail_unless (error != NULL || request == NULL || request->status_code != 200,
++          "the native timeout did not end a stalled request");
++    }
++    g_clear_error (&error);
++    if (request)
++      download_request_unref (request);
++    downloadhelper_free (helper);
++    gst_adaptive_demux_clock_unref (clock);
++    g_cancellable_cancel (server.cancel);
++    g_thread_join (thread);
++    fail_unless_equals_int (server.requests->len, 1);
++    g_ptr_array_unref (server.requests);
++    g_object_unref (server.cancel);
++    g_object_unref (server.listener);
++    g_free (uri);
++  }
++}
++GST_END_TEST;
++
+ GST_START_TEST (test_retained_ranges_are_protocol_specific)
+ {
+   GstElement *hls = gst_element_factory_make ("hlsdemux2", NULL);
+@@ -233,6 +325,9 @@ adaptive_http_headers_suite (void)
+   tcase_add_test (test, test_explicit_headers_are_owned_replaced_and_cleared);
+   tcase_add_test (test, test_downloads_use_latest_explicit_headers);
+   tcase_add_test (test, test_retained_ranges_are_protocol_specific);
++  tcase_add_test (test, test_explicit_request_timeout_replaces_the_default);
++  tcase_add_test (test, test_request_timeout_limits_real_stalls_and_can_be_disabled);
++  tcase_set_timeout (test, 20);
+   return suite;
+ }
+ 
+-- 
+2.56.1
+

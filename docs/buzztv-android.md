@@ -785,3 +785,22 @@ the lost range; it does not establish corrected emulator acceptance.
 Trial198 includes patches0011 and0012, superseding trial197 for Android runtime
 verification. It is built with publish=false. The ongoing trial196 iOS packaging
 run stays separate, and app pins/defaults remain unchanged.
+
+
+## 17. Per-open adaptive request timeout (trial 1.28.9.9)
+
+Patch0013 exposes a private adaptivedemux2 `request-timeout` property backed by
+its actual libsoup session. The default remains10 seconds; zero disables the
+request timeout. It is configured per open, before downloads begin. Runtime
+mutation of an active session is outside this contract. Property handlers use
+the downloader's transfer lock without holding the demux object lock.
+
+Host regressions cover HLS/DASH property defaults and changes, an actual stalled
+downloader request (1 second fails, zero succeeds), and real HLS child requests
+with2.4-second latency (1 fails; zero,3 and the legacy default play). The
+companion controller/FFI validates0..3600 seconds, applies the equivalent direct
+source policy and uses read/connect inactivity timeouts in the HLS proxy,
+allowing healthy long downloads. These host checks do not establish Android or
+iOS timeout acceptance. Trial199 contains all13 patches; trial198's rewind proof
+remains tied to its complete12-patch archive. App pins and production defaults
+remain unchanged.
