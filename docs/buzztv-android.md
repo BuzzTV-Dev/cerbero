@@ -762,3 +762,26 @@ dcd5ff845d4eef8da5e4d2806ce45821c2394431. The source checkout merged
 that upstream revision and the retry regression still passes. Trial197 Android
 is dispatched explicitly without publishing; push CI is skipped to avoid
 duplicating the ongoing trial196 iOS packaging/probe run.
+
+
+## 16. Retained HLS timeline after origin exhaustion (trial 1.28.9.8)
+
+Patch0012 preserves a paused live buffer after ENDLIST. A finite-safe retained
+seek callback is supplied only by HLS; DASH retains its previous behavior and
+does not substitute its clock-derived live bounds for finite media. HLS keeps
+its established segment-time mapping when a final update is parsed, and carries
+that provenance through later ended reloads or rendition synchronization. A
+standalone VOD still starts at zero.
+
+A focused parser regression fails before the mapping fix, including a second
+ended reload, and passes afterward. Parser and protocol-boundary suites pass.
+Real host playback with a30,000-byte cache evicts history, reports10..18 seconds
+while live and10..20 after ingest ends, then seeks14 and resumes advancement.
+The same test initially fails with no retained native range on stock GStreamer.
+Independent source review is clean after fixing the finite-DASH and reload
+cases. SDK196 emulator playback verified bounded origin requests but reproduced
+the lost range; it does not establish corrected emulator acceptance.
+
+Trial198 includes patches0011 and0012, superseding trial197 for Android runtime
+verification. It is built with publish=false. The ongoing trial196 iOS packaging
+run stays separate, and app pins/defaults remain unchanged.
