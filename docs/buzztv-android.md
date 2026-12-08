@@ -804,3 +804,33 @@ allowing healthy long downloads. These host checks do not establish Android or
 iOS timeout acceptance. Trial199 contains all13 patches; trial198's rewind proof
 remains tied to its complete12-patch archive. App pins and production defaults
 remain unchanged.
+
+
+## 18. Complete SDK198/199 source provenance and runtime checks (2026-12-08)
+
+The completed ARM64 and ARMv7 job logs for both SDK198 and SDK199 identify
+upstream1.28 a95e81a26cdf44cd61b8ad18472743bdb67a6e86. Earlier5d9b0f4
+series receipts describe the host proof before the additional upstream subparse
+performance fix; they are not the completed archives' base. The private
+buzztv-1.28 source has now merged that fix. Clean12/13-patch application on
+a95e81a gives trees323999b8501ad880e6697d7a9ccf70ea62d40e2c and
+41791acf6e99816685c62228859e13a3c1fcfe9d respectively; the latter matches
+private source f0b4fcd4. HLS parser, adaptive property/downloader and soup
+suites pass on the aligned source.
+
+SDK198 Android run48092503389 passes both ABIs and universal assembly with
+publication skipped. Complete archive SHA256:
+e55356683858a9e19c5860b7abd46bd81de8dbe906c5ba596c56dc4936e681e5.
+Owned mobile-emulator direct/proxy retries, retained HLS seek/resume after
+exhaustion and bounded MPEG-TS wrap/near-floor/6controls/moving-video checks
+pass. Direct/proxy timeout1 versus0 also passes with2.4-second response
+latency; proxy timeout termination preserves cached native seek/playback.
+
+SDK199 Android run48102061086 passes both ABIs and universal assembly,
+publish=false. Complete archive SHA256:
+f0204b9dc5d5489c093e703cf2dc87044cc6044bb451dd4b0031e159e21d305c.
+The owned mobile emulator uses this entire unmodified SDK: an actual delayed
+adaptive child request fails with timeout1; timeout0 plays advancing moving
+video. Timeout3 and the inherited legacy default also play the same delayed children with advancing moving video. No
+physical phone or TV was used; no production defaults/pins or release gates
+change. The corrected iOS198 build remains separate and in progress.
