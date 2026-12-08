@@ -51,6 +51,7 @@ jobs:
           set -eux
           test "$(uname -m)" = x86_64
           xcodebuild -version
+          if command -v ccache; then ccache --version; else echo 'ccache unavailable; cache launcher disabled'; fi
           df -h /
           PYTHONDONTWRITEBYTECODE=1 python3 ci/buzztv/test_ios_framework.py
       - uses: actions/cache@v4
@@ -65,7 +66,7 @@ jobs:
           home_dir = '${{ github.workspace }}/cb'
           local_sources = '${{ github.workspace }}/cerbero-sources'
           prefix = '${{ github.workspace }}/sdk'
-          use_ccache = True
+          use_ccache = bool(__import__('shutil').which('ccache'))
           num_of_cpus = 3
           ios_min_version = '12.0'
           EOF

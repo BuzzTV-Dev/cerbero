@@ -30,3 +30,14 @@ Two attempts at run47893186854 never acquired hosted arm64 runners: runner_id0, 
 annotations citing macOS arm64 capacity constraints. This is infrastructure failure, not a source/build result.
 Builds now cross-compile both arm64 slices on Intel Xcode runners. The runtime probe remains an arm64 job, and
 release publication still depends on it. The candidate artifact does not imply simulator runtime acceptance.
+
+
+## Compiler-cache availability
+
+The Intel SDK device job in run48081701752 completed bootstrap and source fetch,
+then failed expat's CMake compiler check because its launcher was `ccache` and
+the runner did not provide that executable. The iOS local configuration now
+enables the launcher only when Python shutil.which finds it, and the host guard
+reports availability. This preserves caching on configured hosts while allowing
+a direct compiler invocation on the observed runner. No new host dependency is
+installed. The superseded run is not SDK/runtime acceptance.
