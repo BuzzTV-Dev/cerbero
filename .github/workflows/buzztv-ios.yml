@@ -51,6 +51,11 @@ jobs:
           set -eux
           test "$(uname -m)" = x86_64
           xcodebuild -version
+          # zvbi needs Automake >= 1.16. Cerbero's bundled 1.15.1 is too old;
+          # its recipe already prefers the host autoreconf's directory on PATH.
+          brew install automake
+          automake --version
+          aclocal --version
           if command -v ccache; then ccache --version; else echo 'ccache unavailable; cache launcher disabled'; fi
           df -h /
           PYTHONDONTWRITEBYTECODE=1 python3 ci/buzztv/test_ios_framework.py

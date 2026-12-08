@@ -834,3 +834,33 @@ adaptive child request fails with timeout1; timeout0 plays advancing moving
 video. Timeout3 and the inherited legacy default also play the same delayed children with advancing moving video. No
 physical phone or TV was used; no production defaults/pins or release gates
 change. The corrected iOS198 build remains separate and in progress.
+
+
+## 18. Per-session Software video decoder (trial 1.28.9.10)
+
+Patch0014 adds the private decodebin3 `buzztv-software-video-decode` policy.
+Set it before playback to exclude hardware Video/Image decoder factories from
+this instance's cache. Default remains ranked hardware/software selection.
+Registry ranks never change, so simultaneous/default sessions keep their own
+policy. The setter invalidates a reused instance's cached lists under the same
+factory lock used by readers. Hardware audio policy is unchanged.
+
+The host regression actually selects higher-ranked fake hardware Video/Image
+decoders or the software decoder; Default -> Software -> Default fails without
+the patch, and the Image case failed separately before covering JPEG/MJPEG's
+classification. All six decodebin checks pass. Clean application of all14
+patches on upstreama95e81a produces tree28794934497bcfba2f0487096fe01b34afad2034,
+matching private buzztv-1.28 sourced2b9be32. Native/controller tests cover explicit
+selection, resets and visible rejection on old SDKs, direct MediaCodec or
+embedded Linux. Complete Android/iOS archive/runtime acceptance is pending;
+application pins/defaults are unchanged. Assembly checks the private capability
+string in each ABI's playback archive.
+
+The iOS198 replacement run48101671457 passed the earlier ccache failure but
+both slices then failed zvbi configure: Automake1.16 is required, while the
+bundled build tool is1.15.1. The iOS workflow now installs the existing Automake
+host prerequisite through Homebrew before bootstrap and logs automake/aclocal
+versions. zvbi already prepends the host autoreconf directory for its complete
+host autotools chain. The dependency list is unchanged. The three packaging
+host guards and YAML parsing pass; full native SDK/runtime proof requires the
+replacement CI run. Raw recipe logs are retained in the support checkpoint.

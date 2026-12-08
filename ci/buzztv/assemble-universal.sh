@@ -78,7 +78,7 @@ for abi in ${ABIS}; do
         case "${plugin}" in ''|\#*) continue ;; esac
         archive="${STAGE}/${abi}/lib/gstreamer-1.0/libgst${plugin}.a"
         if [ ! -f "${archive}" ] || ! grep -qaF "${element}" "${archive}"; then
-            echo "ERROR: ${abi} ${plugin} has no ${element} element" >&2
+            echo "ERROR: ${abi} ${plugin} has no ${element} element/capability" >&2
             status=1
         fi
     done < "${ELEMENTS_FILE}"
