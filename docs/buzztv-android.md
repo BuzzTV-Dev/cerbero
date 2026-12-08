@@ -736,3 +736,29 @@ Cookie delta. These host checks do not replace Android emulator/full-package or
 iOS acceptance. Trial195 run47879790117 was cancelled after the confirmed gap;
 trial196 supersedes it, with release publishing disabled. App pins/defaults stay
 unchanged and task3.5 still includes other pending settings/control obligations.
+
+
+## 15. HTTP source retry limits (trial 1.28.9.7)
+
+Patch0011 corrects souphttpsrc counting the first request before comparing its
+retry budget: retries=1 now permits recovery after one failed HTTP500/503 rather
+than making only one request. The documented -1 unlimited policy also bypasses
+the request-entry limit. Its backoff doubles only until the configured cap;
+there is no signed shift after31 failures, and the internal attempt counter
+accommodates the full public signed-int retry budget. Permanent client refusals
+remain immediate. These are BuzzTV-only changes on generated buzztv-1.28.
+
+The C regression fails before the boundary fix and passes afterward. It covers
+0/1/3 and unlimited limits,500/503,403 refusal, recovery after one failure and
+40 failures with positive capped backoff. Actual host HTTP video playback using
+the private soup plugin verifies per-open0/1/5, default behavior and stored
+Reconnect off. Independent review found no remaining issue after correcting the
+backoff. Android/iOS builds and runtime acceptance are separate gates; trial197
+does not change app pins or either production default.
+
+The full eleven-patch series applies cleanly to refreshed upstream1.28
+5d9b0f47d5c522ed0099a5044ba6aba1736ec689, producing tree
+dcd5ff845d4eef8da5e4d2806ce45821c2394431. The source checkout merged
+that upstream revision and the retry regression still passes. Trial197 Android
+is dispatched explicitly without publishing; push CI is skipped to avoid
+duplicating the ongoing trial196 iOS packaging/probe run.
