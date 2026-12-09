@@ -43,6 +43,23 @@ class FrameworkBoundaryTests(unittest.TestCase):
             self.assertEqual(archives, [sqlite.resolve()])
             self.assertEqual(options, [])
 
+    def test_apple_system_frameworks_and_private_rpath(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prefix = root / 'cerbero-sdk'
+            sdk = root / 'iPhoneSimulator.sdk'
+            apple_frameworks = sdk / 'System/Library/Frameworks'
+            archives, options = framework.link_inputs([
+                '-lSystem', '-lc', '-F' + str(apple_frameworks),
+                '-framework', 'AVFoundation', '-Wl,-rpath,' + str(prefix / 'lib'),
+            ], prefix, sdk)
+            self.assertEqual(archives, [])
+            self.assertEqual(options, ['-lSystem', '-lc', '-framework', 'AVFoundation'])
+            with self.assertRaisesRegex(ValueError, 'Framework search path outside'):
+                framework.link_inputs(['-F' + str(root / 'host-frameworks')], prefix, sdk)
+            with self.assertRaisesRegex(ValueError, 'Runtime search path outside'):
+                framework.link_inputs(['-Wl,-rpath,' + str(root / 'host-libs')], prefix, sdk)
+
     def test_private_externs_are_not_proposed_as_public_api(self):
         output = """
 visibility.o:

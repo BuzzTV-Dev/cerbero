@@ -12,12 +12,13 @@ import shutil
 import subprocess
 
 NAME = 'BuzztvGStreamer'
-# libsoup uses Apple's SQLite on iOS; clang resolves this through -isysroot,
-# while any packaged archive still takes precedence in link_inputs.
-SYSTEM_LIBS = {'m', 'dl', 'z', 'bz2', 'iconv', 'resolv', 'c++', 'objc', 'System', 'compression', 'sqlite3'}
+# Resolve platform libraries through -isysroot. Prefer a packaged archive
+# when the target SDK closure ships its own implementation.
+SYSTEM_LIBS = {'c', 'm', 'dl', 'z', 'bz2', 'iconv', 'resolv', 'c++', 'objc',
+               'System', 'compression', 'sqlite3'}
 
 
-def link_inputs(tokens, prefix):
+def link_inputs(tokens, prefix, sdk=None):
     """Reject host-package contamination; force-load each SDK archive once."""
     prefix = prefix.resolve()
     search = [prefix / 'lib', prefix / 'lib/gstreamer-1.0', prefix / 'lib/gio/modules']
@@ -29,6 +30,16 @@ def link_inputs(tokens, prefix):
             if not path.is_relative_to(prefix):
                 raise ValueError(f'Library search path outside the SDK: {path}')
             search.insert(0, path)
+        elif token.startswith('-F'):
+            path = Path(token[2:]).resolve()
+            if sdk is None or path != (sdk / 'System/Library/Frameworks').resolve():
+                raise ValueError(f'Framework search path outside the target SDK: {path}')
+            # The compiler already searches the target frameworks via -isysroot.
+        elif token.startswith('-Wl,-rpath,'):
+            path = Path(token.split(',', 2)[2]).resolve()
+            if not path.is_relative_to(prefix):
+                raise ValueError(f'Runtime search path outside the packaged SDK: {path}')
+            # All packaged libraries are static inputs. Do not retain their build rpath.
         elif token.startswith('-l'):
             name = token[2:]
             archive = next((p / f'lib{name}.a' for p in search if (p / f'lib{name}.a').is_file()), None)
@@ -89,10 +100,10 @@ def build(args):
     cflags = shlex.split(output(['pkg-config', '--cflags', *modules], env=env))
     libraries = shlex.split(output(['pkg-config', '--static', '--libs', *modules], env=env))
     (work / 'pkg-config-libs.txt').write_text(shlex.join(libraries) + '\n')
-    archives, options = link_inputs(libraries, prefix)
-    sdk = output(['xcrun', '--sdk', args.sdk, '--show-sdk-path'])
+    sdk = Path(output(['xcrun', '--sdk', args.sdk, '--show-sdk-path']))
+    archives, options = link_inputs(libraries, prefix, sdk)
     target = f'arm64-apple-ios{args.minimum_ios}' + ('-simulator' if args.sdk == 'iphonesimulator' else '')
-    compiler = ['xcrun', '--sdk', args.sdk, 'clang', '-target', target, '-isysroot', sdk]
+    compiler = ['xcrun', '--sdk', args.sdk, 'clang', '-target', target, '-isysroot', str(sdk)]
     registration = work / 'register.c'
     registration.write_text('#include <gst/gst.h>\n#include <gio/gio.h>\n'
         'extern void g_io_openssl_load(gpointer);\n'
