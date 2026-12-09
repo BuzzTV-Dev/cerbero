@@ -12,7 +12,9 @@ import shutil
 import subprocess
 
 NAME = 'BuzztvGStreamer'
-SYSTEM_LIBS = {'m', 'dl', 'z', 'bz2', 'iconv', 'resolv', 'c++', 'objc', 'System', 'compression'}
+# libsoup uses Apple's SQLite on iOS; clang resolves this through -isysroot,
+# while any packaged archive still takes precedence in link_inputs.
+SYSTEM_LIBS = {'m', 'dl', 'z', 'bz2', 'iconv', 'resolv', 'c++', 'objc', 'System', 'compression', 'sqlite3'}
 
 
 def link_inputs(tokens, prefix):
@@ -86,6 +88,7 @@ def build(args):
     modules = [f'gst{p}' for p in plugins] + ['gioopenssl']
     cflags = shlex.split(output(['pkg-config', '--cflags', *modules], env=env))
     libraries = shlex.split(output(['pkg-config', '--static', '--libs', *modules], env=env))
+    (work / 'pkg-config-libs.txt').write_text(shlex.join(libraries) + '\n')
     archives, options = link_inputs(libraries, prefix)
     sdk = output(['xcrun', '--sdk', args.sdk, '--show-sdk-path'])
     target = f'arm64-apple-ios{args.minimum_ios}' + ('-simulator' if args.sdk == 'iphonesimulator' else '')

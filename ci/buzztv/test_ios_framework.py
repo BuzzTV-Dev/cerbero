@@ -29,6 +29,20 @@ class FrameworkBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Missing SDK archive'):
                 framework.link_inputs(['-lssl'], prefix)
 
+    def test_sqlite_links_from_the_target_sdk_unless_packaged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory)
+            (prefix / 'lib').mkdir()
+            archives, options = framework.link_inputs(['-lsqlite3'], prefix)
+            self.assertEqual(archives, [])
+            self.assertEqual(options, ['-lsqlite3'])
+            # A packaged copy still wins over the platform fallback.
+            sqlite = prefix / 'lib/libsqlite3.a'
+            sqlite.touch()
+            archives, options = framework.link_inputs(['-lsqlite3'], prefix)
+            self.assertEqual(archives, [sqlite.resolve()])
+            self.assertEqual(options, [])
+
     def test_private_externs_are_not_proposed_as_public_api(self):
         output = """
 visibility.o:

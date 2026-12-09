@@ -913,3 +913,21 @@ either ABI. Trial SDK/emulator acceptance is separate and pending. Production
 app pins/defaults and the parent mobile gitlink remain unchanged; mobile native
 settings/adapter and full platform acceptance tasks remain open. No phone or TV
 was used for these checks.
+
+## 20. iOS framework SQLite linker fallback
+
+SDK200 device job147677917707/run48122865675 completed all87 static recipes,
+then the framework helper rejected `sqlite3` as a missing bundled archive.
+The existing libsoup recipe intentionally uses platform SQLite on Apple, so
+`-lsqlite3` now follows the existing system-library allowlist and target SDK
+`-isysroot`. A packaged archive still takes precedence; unknown libraries and
+host search paths remain rejected. Resolved pkg-config inputs are recorded
+before classification for future diagnostics.
+
+The new regression reproduces the failure before the fix and verifies platform
+fallback plus packaged-archive precedence afterward. All four iOS host guards
+and both Android assembler guards pass; independent source review is clean.
+This does not prove a successful actual framework link or runtime acceptance.
+Native patches, package version and production app pins/defaults are unchanged.
+The old device and simulator jobs both subsequently failed; a corrected
+non-publishing workflow is required for actual iOS acceptance.
