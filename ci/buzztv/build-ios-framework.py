@@ -63,6 +63,17 @@ def link_inputs(tokens, prefix, sdk=None):
     return archives, options
 
 
+def runtime_linker_options(options, sdk):
+    # pkg-config does not report the C++ runtime for MoltenVK. The static
+    # GNU iconv archive and Apple's iconv library provide different symbols.
+    flags = ('-lc++', '-liconv')
+    stubs = [sdk / 'usr/lib' / f'lib{flag[2:]}.tbd' for flag in flags]
+    for stub in stubs:
+        if not stub.is_file():
+            raise ValueError(f'Missing iOS system library {stub.name}: {stub}')
+    return [option for option in options if option not in flags] + list(map(str, stubs))
+
+
 def public_symbols(nm_output):
     # nm -gU includes private externs in archives; those cannot be exported by ld.
     return sorted({line.split()[-1] for line in nm_output.splitlines()
@@ -135,7 +146,7 @@ def build(args):
                '-Xlinker', '-exported_symbols_list', '-Xlinker', str(export_file)]
     for archive in archives:
         command.extend(['-Xlinker', '-force_load', '-Xlinker', str(archive)])
-    subprocess.run([*command, *options], check=True)
+    subprocess.run([*command, *runtime_linker_options(options, sdk)], check=True)
     description = output(['file', str(framework / NAME)])
     if 'dynamically linked shared library' not in description:
         raise ValueError(description)
@@ -180,5 +191,5 @@ if __name__ == '__main__':
     parser.add_argument('--plugins', type=Path, default=Path(__file__).with_name('ios-plugins.txt'))
     parser.add_argument('--version', required=True)
     parser.add_argument('--build-number', default='1')
-    parser.add_argument('--minimum-ios', default='12.0')
+    parser.add_argument('--minimum-ios', default='15.0')
     build(parser.parse_args())

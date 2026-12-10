@@ -44,6 +44,28 @@ class FrameworkBoundaryTests(unittest.TestCase):
             self.assertEqual(archives, [sqlite.resolve()])
             self.assertEqual(options, [])
 
+    def test_platform_iconv_and_libcxx_are_linked_alongside_packaged_iconv(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prefix = root / 'cerbero-sdk'
+            sdk = root / 'iPhoneOS.sdk'
+            (prefix / 'lib').mkdir(parents=True)
+            (sdk / 'usr/lib').mkdir(parents=True)
+            packaged_iconv = prefix / 'lib/libiconv.a'
+            packaged_iconv.touch()
+            sdk_iconv = sdk / 'usr/lib/libiconv.tbd'
+            sdk_libcxx = sdk / 'usr/lib/libc++.tbd'
+            sdk_iconv.touch()
+            sdk_libcxx.touch()
+
+            archives, options = framework.link_inputs(['-liconv', '-lc++', '-lm'], prefix, sdk)
+            self.assertEqual(archives, [packaged_iconv.resolve()])
+            self.assertEqual(framework.runtime_linker_options(options, sdk),
+                             ['-lm', str(sdk_libcxx), str(sdk_iconv)])
+            sdk_iconv.unlink()
+            with self.assertRaisesRegex(ValueError, 'Missing iOS system library libiconv.tbd'):
+                framework.runtime_linker_options(options, sdk)
+
     def test_apple_system_frameworks_and_private_rpath(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

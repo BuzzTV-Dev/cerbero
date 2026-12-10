@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -15,6 +16,8 @@ def run(command, **kwargs):
 
 def verify(framework, receipt):
     framework = framework.resolve()
+    with (framework / 'Info.plist').open('rb') as info:
+        minimum_ios = plistlib.load(info)['MinimumOSVersion']
     devices = json.loads(run(['xcrun', 'simctl', 'list', 'devices', 'available', '--json']))['devices']
     candidates = [(runtime, device) for runtime, entries in devices.items() if '.iOS-' in runtime
                   for device in entries if device['name'].startswith('iPhone') and device.get('isAvailable')]
@@ -67,7 +70,7 @@ int main(void) {
 ''')
             target = work / 'probe'
             sdk = run(['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-path'])
-            subprocess.run(['xcrun', '--sdk', 'iphonesimulator', 'clang', '-target', 'arm64-apple-ios12.0-simulator',
+            subprocess.run(['xcrun', '--sdk', 'iphonesimulator', 'clang', '-target', f'arm64-apple-ios{minimum_ios}-simulator',
                             '-isysroot', sdk,
                             '-I' + str(staged / 'Headers'), '-F' + str(work / 'Frameworks'),
                             str(source), '-framework', 'BuzztvGStreamer',

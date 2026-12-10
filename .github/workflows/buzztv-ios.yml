@@ -27,6 +27,7 @@ permissions:
 env:
   CERBERO_ARGS: '--timestamps --clocktime -v debug'
   CERBERO_PACKAGE: gstreamer-1.0-buzztv-ios
+  GSTREAMER_IOS_MINIMUM: '15.0'
 
 jobs:
   build:
@@ -78,7 +79,7 @@ jobs:
           prefix = '${{ github.workspace }}/sdk'
           use_ccache = bool(__import__('shutil').which('ccache'))
           num_of_cpus = 3
-          ios_min_version = '12.0'
+          ios_min_version = '${{ env.GSTREAMER_IOS_MINIMUM }}'
           EOF
           echo "CCACHE_DIR=${{ github.workspace }}/.ccache" >> "$GITHUB_ENV"
           echo 'CCACHE_MAXSIZE=1G' >> "$GITHUB_ENV"
@@ -116,7 +117,8 @@ jobs:
         run: |
           python3 ci/buzztv/build-ios-framework.py --prefix "$PWD/sdk" \
             --sdk '${{ matrix.sdk }}' --output "$PWD/slice" \
-            --version "$GST_VERSION" --build-number '${{ github.run_number }}'
+            --version "$GST_VERSION" --build-number '${{ github.run_number }}' \
+            --minimum-ios "$GSTREAMER_IOS_MINIMUM"
       - uses: actions/upload-artifact@v4
         with:
           name: gstreamer-${{ matrix.slice }}
