@@ -82,6 +82,13 @@ def output(args, **kwargs):
     return subprocess.check_output(args, text=True, **kwargs).strip()
 
 
+def archive_api_exports(archives, registration):
+    # Rust archives can carry LLVM IR alongside their Mach-O code. Xcode's
+    # LLVM reader can be older than rustc; export only native definitions.
+    symbols = output(['xcrun', 'nm', '--no-llvm-bc', '-m', *map(str, archives), str(registration)])
+    return api_exports(public_symbols(symbols))
+
+
 def build(args):
     prefix = args.prefix.resolve()
     framework = args.output.resolve() / f'{NAME}.framework'
@@ -117,8 +124,7 @@ def build(args):
         + '    g_once_init_leave(&initialized, 1);\n  }\n}\n')
     obj = work / 'register.o'
     subprocess.run([*compiler, *cflags, '-fPIC', '-c', str(registration), '-o', str(obj)], check=True)
-    symbols = output(['xcrun', 'nm', '-m', *map(str, archives), str(obj)])
-    exports = api_exports(public_symbols(symbols))
+    exports = archive_api_exports(archives, obj)
     required = {'_gst_init', '_gst_element_factory_find', '_g_object_unref', '_buzztv_gst_register_static_plugins'}
     if not required.issubset(exports):
         raise ValueError(f'Missing required public symbols: {required.difference(exports)}')

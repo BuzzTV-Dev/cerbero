@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location('ios_framework', Path(__file__).with_name('build-ios-framework.py'))
 framework = importlib.util.module_from_spec(spec)
@@ -69,6 +70,22 @@ visibility.o:
 0000000000000000 (__TEXT,__text) non-external _gst_local_fixture
 """
         self.assertEqual(framework.public_symbols(output), ['_gst_public_fixture'])
+
+    def test_archive_export_scan_reads_mach_o_definitions_without_parsing_llvm_ir(self):
+        archives = [Path('libgstreamer-1.0.a'), Path('libgstrsclosedcaption.a')]
+        registration = Path('register.o')
+        symbols = """
+0000000000000000 (__TEXT,__text) external _gst_init
+0000000000000004 (__TEXT,__text) external _gst_plugin_rsclosedcaption_register
+0000000000000008 (__TEXT,__text) external _buzztv_gst_register_static_plugins
+000000000000000c (__TEXT,__text) private external _gst_hidden
+"""
+        with mock.patch.object(framework, 'output', return_value=symbols) as nm:
+            exports = framework.archive_api_exports(archives, registration)
+        nm.assert_called_once_with([
+            'xcrun', 'nm', '--no-llvm-bc', '-m', *map(str, archives), str(registration),
+        ])
+        self.assertEqual(exports, ['_buzztv_gst_register_static_plugins', '_gst_init'])
 
     def test_export_filter_hides_codec_and_plugin_implementation_symbols(self):
         symbols = ['_gst_init', '_gst_buffer_new', '_g_object_unref', '_glib_major_version',

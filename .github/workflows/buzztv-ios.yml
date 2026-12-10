@@ -51,6 +51,11 @@ jobs:
           set -eux
           test "$(uname -m)" = x86_64
           xcodebuild -version
+          probe=$(mktemp -d "${TMPDIR:-/tmp}/buzztv-nm.XXXXXX")
+          trap 'rm -rf "$probe"' EXIT
+          printf 'int buzztv_nm_probe(void) { return 0; }\n' |
+            xcrun --sdk '${{ matrix.sdk }}' clang -arch arm64 -c -x c - -o "$probe/native.o"
+          xcrun nm --no-llvm-bc -m "$probe/native.o" | grep ' external _buzztv_nm_probe$'
           # zvbi needs Automake >= 1.16. Cerbero's bundled 1.15.1 is too old;
           # its recipe already prefers the host autoreconf's directory on PATH.
           brew install automake
