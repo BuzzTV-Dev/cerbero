@@ -1,0 +1,1660 @@
+From 1d33d6e7c0130f02cfdede7b5ea6312bcc29ba02 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Fri, 4 Dec 2026 21:43:29 +0200
+Subject: [PATCH] mpegtsdemux: discover retained KEY_UNIT sync before replay
+
+Bound discovery to the captured retained byte window, find every H264 stream sync point before output, and replay from the earliest required PES. Preserve full PES data and parser timing, revalidate transport-byte coverage, and clear discovery/replay state on hard flush. MediaCodec now waits for a framed sync point instead of accepting undecodable delta frames.
+
+Add retained-window, no-repeat-header, staggered-video, missing-sync, expiry, hard-flush and multi-AU timing/paused-preview regressions. Host demux suite: 30 checks pass. Changed plugin archives compile for Android ARM64 and ARMv7. Native mobile-emulator acceptance is recorded separately in the private packaging repository.
+---
+ .../gst/mpegtsdemux/mpegtsbase.c              |  15 +-
+ .../gst/mpegtsdemux/mpegtsbase.h              |   4 +
+ .../gst-plugins-bad/gst/mpegtsdemux/tsdemux.c | 242 +++++++-
+ .../gst-plugins-bad/gst/mpegtsdemux/tsdemux.h |   7 +
+ .../sys/androidmedia/gstamcvideodec.c         |   2 +
+ .../tests/check/elements/mpegtsdemux.c        | 546 ++++++++++++++++++
+ .../tests/files/tsdemux-keyunit-fixtures.md   |  29 +
+ .../tests/files/tsdemux-keyunit-multiau.ts    | Bin 0 -> 119380 bytes
+ .../tests/files/tsdemux-keyunit-no-headers.ts | Bin 0 -> 119380 bytes
+ .../tests/files/tsdemux-keyunit-staggered.ts  | Bin 0 -> 169952 bytes
+ .../tests/files/tsdemux-keyunit.ts            | Bin 0 -> 119380 bytes
+ 11 files changed, 840 insertions(+), 5 deletions(-)
+ create mode 100644 subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-fixtures.md
+ create mode 100644 subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-multiau.ts
+ create mode 100644 subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-no-headers.ts
+ create mode 100644 subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-staggered.ts
+ create mode 100644 subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit.ts
+
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c
+index ec0d612..6950ad2 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c
+@@ -1751,6 +1751,14 @@ mpegts_base_loop (MpegTSBase * base)
+     case BASE_MODE_STREAMING:
+     {
+       GstBuffer *buf = NULL;
++      MpegTSBaseClass *klass = GST_MPEGTS_BASE_GET_CLASS (base);
++      guint length = 100 * base->packetsize;
++      if (klass->get_pull_size)
++        length = klass->get_pull_size (base, length);
++      if (!length) {
++        ret = GST_FLOW_ERROR;
++        goto error;
++      }
+ 
+       GST_DEBUG ("Pulling data from %" G_GUINT64_FORMAT, base->seek_offset);
+ 
+@@ -1758,8 +1766,7 @@ mpegts_base_loop (MpegTSBase * base)
+         /* No configured seek, set a valid seqnum */
+         base->last_seek_seqnum = gst_util_seqnum_next ();
+       }
+-      ret = gst_pad_pull_range (base->sinkpad, base->seek_offset,
+-          100 * base->packetsize, &buf);
++      ret = gst_pad_pull_range (base->sinkpad, base->seek_offset, length, &buf);
+       if (G_UNLIKELY (ret != GST_FLOW_OK))
+         goto error;
+       base->seek_offset += gst_buffer_get_size (buf);
+@@ -1837,6 +1844,10 @@ mpegts_base_handle_seek_event (MpegTSBase * base, GstPad * pad,
+     return TRUE;
+   }
+ 
++
++
++
++
+   if (base->mode == BASE_MODE_PUSHING) {
+     /* First try if upstream supports seeking in TIME format */
+     if (gst_pad_push_event (base->sinkpad, gst_event_ref (event))) {
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.h b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.h
+index 3d463f4..59afbfb 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.h
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.h
+@@ -210,6 +210,10 @@ struct _MpegTSBaseClass {
+   /* seek is called to wait for seeking */
+   GstFlowReturn (*seek) (MpegTSBase * base, GstEvent * event);
+ 
++  /* Limit a pull before it can wait beyond a bounded discovery window.
++   * Zero refuses the next pull. NULL preserves the normal block size. */
++  guint (*get_pull_size) (MpegTSBase * base, guint maximum);
++
+   /* Drain all currently pending data */
+   GstFlowReturn (*drain) (MpegTSBase * base);
+ 
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+index a098177..3d9edb7 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+@@ -213,6 +213,10 @@ struct _TSDemuxStream
+   /* if != 0, output only PES from that substream */
+   guint8 target_pes_substream;
+   gboolean needs_keyframe;
++  gboolean keyframe_forward;
++  guint64 pes_offset;
++  guint64 keyframe_pes_offset;
++  guint keyframe_au_offset;
+ 
+   GstClockTime seeked_pts, seeked_dts;
+ 
+@@ -327,6 +331,7 @@ gst_ts_demux_stream_added (MpegTSBase * base, MpegTSBaseStream * stream,
+ static void
+ gst_ts_demux_stream_removed (MpegTSBase * base, MpegTSBaseStream * stream);
+ static GstFlowReturn gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event);
++static guint gst_ts_demux_get_pull_size (MpegTSBase * base, guint maximum);
+ static void gst_ts_demux_set_property (GObject * object, guint prop_id,
+     const GValue * value, GParamSpec * pspec);
+ static void gst_ts_demux_get_property (GObject * object, guint prop_id,
+@@ -452,6 +457,7 @@ gst_ts_demux_class_init (GstTSDemuxClass * klass)
+   ts_class->stream_added = gst_ts_demux_stream_added;
+   ts_class->stream_removed = gst_ts_demux_stream_removed;
+   ts_class->seek = GST_DEBUG_FUNCPTR (gst_ts_demux_do_seek);
++  ts_class->get_pull_size = GST_DEBUG_FUNCPTR (gst_ts_demux_get_pull_size);
+   ts_class->flush = GST_DEBUG_FUNCPTR (gst_ts_demux_flush);
+   ts_class->drain = GST_DEBUG_FUNCPTR (gst_ts_demux_drain);
+ }
+@@ -480,6 +486,8 @@ gst_ts_demux_reset (MpegTSBase * base)
+   demux->group_id = G_MAXUINT;
+ 
+   demux->last_seek_offset = -1;
++  demux->keyframe_scan = FALSE;
++  demux->keyframe_replay = FALSE;
+   demux->program_generation = 0;
+ 
+   demux->mpeg_pts_offset = 0;
+@@ -1071,6 +1079,63 @@ gst_ts_demux_adjust_seek_offset_for_keyframe (TSDemuxStream * stream,
+   return TRUE;
+ }
+ 
++/* Scan Annex-B without requiring parameter sets after a seek: downstream
++ * parsers/decoders retain their negotiated configuration across a soft flush. */
++static gboolean
++find_h264_idr (const guint8 * data, gsize size, guint * offset)
++{
++  guint i;
++  for (i = 0; i + 3 < size; i++) {
++    if (!data[i] && !data[i + 1] && data[i + 2] == 1 &&
++        (data[i + 3] & 0x1f) == 5) {
++      *offset = i;
++      return TRUE;
++    }
++  }
++  return FALSE;
++}
++
++/* The replay prefix, not just its requested TIME target, must still exist. */
++static gboolean
++keyunit_byte_window (GstTSDemux * demux, guint64 offset, guint64 * end)
++{
++  MpegTSBase *base = (MpegTSBase *) demux;
++  GstQuery *query = gst_query_new_buffering (GST_FORMAT_BYTES);
++  GstBufferingMode mode;
++  gboolean found = FALSE;
++  guint i;
++  if (GST_PAD_MODE (base->sinkpad) == GST_PAD_MODE_PULL &&
++      gst_pad_peer_query (base->sinkpad, query)) {
++    gst_query_parse_buffering_stats (query, &mode, NULL, NULL, NULL);
++    if (mode == GST_BUFFERING_TIMESHIFT) {
++      for (i = 0; i < gst_query_get_n_buffering_ranges (query); i++) {
++        gint64 start, stop;
++        gst_query_parse_nth_buffering_range (query, i, &start, &stop);
++        if (start >= 0 && stop > start && offset >= (guint64) start &&
++            offset < (guint64) stop) {
++          *end = stop;
++          found = TRUE;
++          break;
++        }
++      }
++    }
++  }
++  gst_query_unref (query);
++  return found;
++}
++
++static guint
++gst_ts_demux_get_pull_size (MpegTSBase * base, guint maximum)
++{
++  GstTSDemux *demux = (GstTSDemux *) base;
++  if (!demux->keyframe_scan)
++    return maximum;
++  if (base->seek_offset >= demux->keyframe_scan_end)
++    return 0;
++  return MIN ((guint64) maximum,
++      demux->keyframe_scan_end - base->seek_offset);
++}
++
+ static GstFlowReturn
+ gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event)
+ {
+@@ -1147,6 +1212,18 @@ gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event)
+     demux->last_seek_offset = base->seek_offset;
+     /* Reset segment if we're not doing an accurate seek */
+     demux->reset_segment = (!(flags & GST_SEEK_FLAG_ACCURATE));
++    demux->keyframe_scan = FALSE;
++    demux->keyframe_replay = FALSE;
++    demux->keyframe_common_start = seeksegment.start;
++    demux->keyframe_restart_offset = start_offset;
++    if ((flags & GST_SEEK_FLAG_KEY_UNIT) && !(flags & GST_SEEK_FLAG_ACCURATE) &&
++        keyunit_byte_window (demux, start_offset, &demux->keyframe_scan_end)) {
++      for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
++        TSDemuxStream *candidate = tmp->data;
++        if (candidate->pad && candidate->scan_function)
++          demux->keyframe_scan = TRUE;
++      }
++    }
+ 
+     /* Clear any existing segment - it will be recalculated after streaming recommences */
+     gst_event_replace (&demux->segment_event, NULL);
+@@ -1154,8 +1231,12 @@ gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event)
+     for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
+       TSDemuxStream *stream = tmp->data;
+ 
+-      if (flags & GST_SEEK_FLAG_ACCURATE)
+-        stream->needs_keyframe = TRUE;
++      /* A bounded pre-roll can start inside a GOP. Find H264 sync before
++       * pushing anything into the downstream preroll queues. */
++      stream->keyframe_forward = demux->keyframe_scan && stream->scan_function;
++      stream->keyframe_pes_offset = G_MAXUINT64;
++      stream->needs_keyframe = (flags & GST_SEEK_FLAG_ACCURATE) ||
++          (stream->keyframe_forward && stream->scan_function);
+ 
+       stream->seeked_pts = GST_CLOCK_TIME_NONE;
+       stream->seeked_dts = GST_CLOCK_TIME_NONE;
+@@ -2409,6 +2490,7 @@ gst_ts_demux_stream_added (MpegTSBase * base, MpegTSBaseStream * bstream,
+     demux->reset_segment =
+         (!(base->out_segment.flags & GST_SEEK_FLAG_ACCURATE));
+     stream->needs_keyframe = FALSE;
++    stream->keyframe_forward = FALSE;
+     stream->discont = TRUE;
+     stream->pts = GST_CLOCK_TIME_NONE;
+     stream->dts = GST_CLOCK_TIME_NONE;
+@@ -2538,6 +2620,10 @@ gst_ts_demux_stream_flush (TSDemuxStream * stream, GstTSDemux * tsdemux,
+   if (hard) {
+     stream->first_pts = GST_CLOCK_TIME_NONE;
+     stream->need_newsegment = TRUE;
++    stream->needs_keyframe = FALSE;
++    stream->keyframe_forward = FALSE;
++    stream->keyframe_pes_offset = G_MAXUINT64;
++    stream->keyframe_au_offset = 0;
+   }
+ }
+ 
+@@ -3091,6 +3177,8 @@ gst_ts_demux_queue_data (GstTSDemux * demux, TSDemuxStream * stream,
+ 
+   size = packet->data_end - packet->payload;
+   data = packet->payload;
++  if (packet->payload_unit_start_indicator)
++    stream->pes_offset = packet->offset;
+ 
+   if (stream->state == PENDING_PACKET_EMPTY) {
+     if (G_UNLIKELY (!packet->payload_unit_start_indicator)) {
+@@ -3857,6 +3945,124 @@ gst_ts_demux_push_pending_data (GstTSDemux * demux, TSDemuxStream * stream,
+     goto beach;
+   }
+ 
++  if (demux->keyframe_scan) {
++    GList *tmp;
++    gboolean ready = TRUE;
++    guint idr;
++    guint64 end;
++
++    if (stream->keyframe_forward && stream->needs_keyframe &&
++        GST_CLOCK_TIME_IS_VALID (stream->pts) &&
++        find_h264_idr (stream->data, stream->current_size, &idr)) {
++      stream->keyframe_pes_offset = stream->pes_offset;
++      stream->keyframe_au_offset = idr;
++      stream->needs_keyframe = FALSE;
++      demux->keyframe_common_start = MAX (demux->keyframe_common_start,
++          stream->pts);
++    }
++    for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
++      TSDemuxStream *candidate = tmp->data;
++      if (candidate->keyframe_forward && candidate->needs_keyframe)
++        ready = FALSE;
++    }
++    g_free (stream->data);
++    stream->data = NULL;
++    stream->first_pts = GST_CLOCK_TIME_NONE;
++    if (!ready)
++      goto beach;
++    /* Replay needs the earliest discovered RAP, not the discarded delta
++     * prefix at the moving floor. Requiring that old prefix would reject every
++     * floor-clipped seek as soon as ingest advances by even one byte. */
++    demux->keyframe_restart_offset = G_MAXUINT64;
++    {
++      for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
++        TSDemuxStream *candidate = tmp->data;
++        if (candidate->keyframe_forward) {
++          demux->keyframe_restart_offset = MIN (demux->keyframe_restart_offset,
++              candidate->keyframe_pes_offset);
++        }
++      }
++      /* PES payload offsets exclude TS headers/adaptation fields. Revalidate
++       * through the end of the actual pull containing the last discovered
++       * IDR, rather than adding an elementary offset to a transport offset. */
++      if (!keyunit_byte_window (demux, demux->keyframe_restart_offset, &end) ||
++          end < base->seek_offset) {
++        res = GST_FLOW_ERROR;
++        goto beach;
++      }
++    }
++    /* No second downstream flush: retain codec configuration and PCR history.
++     * Decode preroll before the common start; decoded sinks clip it rather
++     * than filling an early-ready stream's queue before the other sync AU. */
++    gst_ts_demux_flush_streams (demux, FALSE);
++    for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
++      TSDemuxStream *candidate = tmp->data;
++      candidate->first_pts = GST_CLOCK_TIME_NONE;
++      candidate->seeked_pts = candidate->seeked_dts = GST_CLOCK_TIME_NONE;
++      candidate->need_newsegment = TRUE;
++      candidate->needs_keyframe = candidate->keyframe_forward;
++    }
++    g_mutex_lock (&demux->lock);
++    gst_event_replace (&demux->segment_event, NULL);
++    base->out_segment.start = base->out_segment.position =
++        base->out_segment.time = demux->keyframe_common_start;
++    demux->reset_segment = FALSE;
++    g_mutex_unlock (&demux->lock);
++    demux->keyframe_scan = FALSE;
++    demux->keyframe_replay = TRUE;
++    base->seek_offset = demux->keyframe_restart_offset;
++    mpegts_packetizer_flush (base->packetizer, FALSE);
++    base->mode = BASE_MODE_SEEKING;
++    res = GST_FLOW_REWINDING;
++    goto beach;
++  }
++
++  if (demux->keyframe_replay) {
++    if (stream->keyframe_forward && stream->needs_keyframe) {
++      guint idr;
++      if (stream->pes_offset < stream->keyframe_pes_offset) {
++        g_free (stream->data);
++        stream->first_pts = GST_CLOCK_TIME_NONE;
++        goto beach;
++      }
++      if (stream->pes_offset != stream->keyframe_pes_offset ||
++          !find_h264_idr (stream->data, stream->current_size, &idr) ||
++          idr != stream->keyframe_au_offset) {
++        g_free (stream->data);
++        res = GST_FLOW_ERROR;
++        goto beach;
++      }
++      /* Preserve all AUs: their PES timestamp and parser-derived DTS must
++       * match uninterrupted playback. Decoders reject pre-sync delta AUs. */
++      stream->needs_keyframe = FALSE;
++      stream->first_pts = stream->pts;
++    } else if (!stream->scan_function &&
++        GST_CLOCK_TIME_IS_VALID (stream->pts) &&
++        stream->pts < demux->keyframe_common_start) {
++      g_free (stream->data);
++      stream->first_pts = GST_CLOCK_TIME_NONE;
++      goto beach;
++    }
++  }
++
++  if (demux->keyframe_replay) {
++    GList *tmp;
++    gboolean pending = FALSE;
++    for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
++      TSDemuxStream *candidate = tmp->data;
++      if (candidate->keyframe_forward && candidate->needs_keyframe)
++        pending = TRUE;
++    }
++    if (!pending) {
++      demux->keyframe_replay = FALSE;
++      for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
++        TSDemuxStream *candidate = tmp->data;
++        candidate->keyframe_forward = FALSE;
++        candidate->keyframe_pes_offset = G_MAXUINT64;
++      }
++    }
++  }
++
+   if (stream->needs_keyframe) {
+     MpegTSBase *base = (MpegTSBase *) demux;
+     guint64 seek_floor;
+@@ -3868,7 +4074,8 @@ gst_ts_demux_push_pending_data (GstTSDemux * demux, TSDemuxStream * stream,
+       goto beach;
+     }
+     if ((gst_ts_demux_adjust_seek_offset_for_keyframe (stream, stream->data,
+-                stream->current_size)) || demux->last_seek_offset <= seek_floor) {
++                stream->current_size)) || (!stream->keyframe_forward &&
++            demux->last_seek_offset <= seek_floor)) {
+       GST_DEBUG_OBJECT (stream->pad,
+           "Got Keyframe, ready to go at %" GST_TIME_FORMAT,
+           GST_TIME_ARGS (stream->pts));
+@@ -3881,6 +4088,10 @@ gst_ts_demux_push_pending_data (GstTSDemux * demux, TSDemuxStream * stream,
+       stream->seeked_pts = stream->pts;
+       stream->seeked_dts = stream->dts;
+       stream->needs_keyframe = FALSE;
++    } else if (stream->keyframe_forward) {
++      stream->first_pts = GST_CLOCK_TIME_NONE;
++      g_free (stream->data);
++      goto beach;
+     } else {
+       GList *tmp;
+       GST_DEBUG_OBJECT (stream->pad, "Rewinding after keyframe seek failure");
+@@ -4031,6 +4242,7 @@ gst_ts_demux_push_pending_data (GstTSDemux * demux, TSDemuxStream * stream,
+     stream->nb_out_buffers += n;
+   }
+ 
++
+   /* If this proceeded past the end of the configured segment, mark it as EOS */
+   if (res == GST_FLOW_OK) {
+     /* If the pad returned anything other than GST_FLOW_OK, the flow combiner
+@@ -4103,6 +4315,11 @@ gst_ts_demux_handle_packet (GstTSDemux * demux, TSDemuxStream * stream,
+   GstFlowReturn res = GST_FLOW_OK;
+   guint8 cc = FLAGS_CONTINUITY_COUNTER (packet->scram_afc_cc);
+ 
++  if (demux->keyframe_scan && packet->offset >= demux->keyframe_scan_end) {
++    GST_WARNING_OBJECT (demux, "No sync point for every video in retained window");
++    return GST_FLOW_ERROR;
++  }
++
+   GST_LOG_OBJECT (demux, "pid 0x%04x pusi:%d, afc:%d, cc:%d, payload:%p",
+       packet->pid, packet->payload_unit_start_indicator,
+       packet->scram_afc_cc & 0x30, cc, packet->payload);
+@@ -4164,6 +4381,19 @@ gst_ts_demux_handle_packet (GstTSDemux * demux, TSDemuxStream * stream,
+   if ((res == GST_FLOW_OK || res == GST_FLOW_NOT_LINKED)
+       && stream->pad) {
+     gst_ts_demux_queue_data (demux, stream, packet);
++    /* Discovery needs only the AU location, not the complete IDR body. This
++     * also handles an IDR in the final, unfinished PES of the captured window. */
++    if (demux->keyframe_scan && stream->keyframe_forward &&
++        stream->needs_keyframe) {
++      guint idr;
++      if (find_h264_idr (stream->data, stream->current_size, &idr)) {
++        res = gst_ts_demux_push_pending_data (demux, stream, NULL);
++        if (res == GST_FLOW_REWINDING)
++          return GST_FLOW_OK;
++        if (res != GST_FLOW_OK)
++          return res;
++      }
++    }
+     GST_LOG_OBJECT (demux, "current_size:%d, expected_size:%d",
+         stream->current_size, stream->expected_size);
+     /* Finally check if the data we queued completes a packet, or got too
+@@ -4189,6 +4419,12 @@ gst_ts_demux_flush (MpegTSBase * base, gboolean hard)
+ {
+   GstTSDemux *demux = GST_TS_DEMUX_CAST (base);
+ 
++  if (hard) {
++    demux->keyframe_scan = FALSE;
++    demux->keyframe_replay = FALSE;
++    demux->keyframe_scan_end = demux->keyframe_restart_offset = 0;
++    demux->keyframe_common_start = GST_CLOCK_TIME_NONE;
++  }
+   gst_ts_demux_flush_streams (demux, hard);
+ 
+   g_mutex_lock (&demux->lock);
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.h b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.h
+index 76be6bb..f118e73 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.h
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.h
+@@ -103,6 +103,13 @@ struct _GstTSDemux
+   /* Used when seeking for a keyframe to go backward in the stream */
+   guint64 last_seek_offset;
+ 
++  /* Bounded discovery/replay for retained H264 KEY_UNIT seeks. */
++  gboolean keyframe_scan;
++  gboolean keyframe_replay;
++  guint64 keyframe_restart_offset;
++  guint64 keyframe_scan_end;
++  GstClockTime keyframe_common_start;
++
+   /* The current difference between PES PTSs and our output running times,
+    * in the MPEG time domain. This is used for potentially updating
+    * SCTE 35 sections' pts_adjustment further down the line (eg mpegtsmux) */
+diff --git a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
+index c89096a..be96008 100644
+--- a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
++++ b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
+@@ -432,6 +432,8 @@ gst_amc_video_dec_class_init (GstAmcVideoDecClass * klass)
+ static void
+ gst_amc_video_dec_init (GstAmcVideoDec * self)
+ {
++  gst_video_decoder_set_needs_sync_point (GST_VIDEO_DECODER (self), TRUE);
++
+   gst_video_decoder_set_packetized (GST_VIDEO_DECODER (self), TRUE);
+   gst_video_decoder_set_needs_format (GST_VIDEO_DECODER (self), TRUE);
+ 
+diff --git a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+index 4cd5cbd..eff27d5 100644
+--- a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
++++ b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+@@ -20,8 +20,10 @@
+ 
+ #include <gst/gst.h>
+ #include <gst/base/gstbasesrc.h>
++#include <gst/video/gstvideodecoder.h>
+ #include <gst/check/gstcheck.h>
+ #include <gst/check/gstharness.h>
++#include <glib/gstdio.h>
+ 
+ #define PACKETSIZE 188
+ 
+@@ -933,6 +935,538 @@ GST_START_TEST (test_tsdemux_ignore_pcr_rollover)
+ 
+ GST_END_TEST;
+ 
++/* Pull-mode retained KEY_UNIT seeks must find video sync before feeding either
++ * bounded output queue. Fixture: 8s black32x32@10 H264 GOP20 + mono AAC,
++ * generated by ffmpeg/libx264; no external tools are needed when running this
++ * test. */
++typedef struct {
++  GstElement *pipeline;
++  GstPad *video_pad;
++  guint64 size;
++  gint after_seek;
++  gint first_video_keyframe;
++  gint video_buffers;
++  gint video_pads;
++  gint video_streams;
++  gboolean decoded;
++  gint decoded_streams;
++  guint64 floor_after_pull;
++  gint seek_pulls;
++  gint floor_published;
++  gint expired_pulls;
++  GstPad *demux_sink;
++  GMutex lock;
++  GCond condition;
++  gboolean interrupt_discovery;
++  gboolean waiting_pull;
++  gboolean release_pull;
++  gboolean restart_started;
++  GstClockTime first_restart_pts;
++  GstClockTime first_initial_pts;
++  const gchar *fixture_path;
++  gboolean check_au_timestamps;
++  gboolean seek_paused;
++  GstClockTime seek_preroll_pts;
++  guint initial_decoded_frames;
++  GstClockTime initial_decoded_rap, seek_decoded_rap;
++  guint initial_keyframes;
++  guint seek_keyframes;
++  GstClockTime initial_rap_pts, initial_rap_dts;
++  GstClockTime seek_rap_pts, seek_rap_dts;
++} KeyUnitSeekState;
++
++static GstPadProbeReturn
++keyunit_retained_query (GstPad *pad, GstPadProbeInfo *info, gpointer data)
++{
++  KeyUnitSeekState *state = data;
++  GstQuery *query = GST_PAD_PROBE_INFO_QUERY (info);
++  GstFormat format;
++  if (GST_QUERY_TYPE (query) == GST_QUERY_BUFFERING) {
++    gst_query_parse_buffering_range (query, &format, NULL, NULL, NULL);
++    if (format == GST_FORMAT_BYTES) {
++      guint64 floor = g_atomic_int_get (&state->after_seek) ? 30 * 188 : 0;
++      if (floor && state->floor_after_pull
++          && g_atomic_int_get (&state->seek_pulls)) {
++        floor = state->floor_after_pull;
++        g_atomic_int_set (&state->floor_published, TRUE);
++      }
++      gst_query_set_buffering_percent (query, FALSE, 100);
++      gst_query_set_buffering_stats (
++          query, GST_BUFFERING_TIMESHIFT, -1, -1, -1);
++      gst_query_set_buffering_range (query, format, floor, state->size, -1);
++      gst_query_add_buffering_range (query, floor, state->size);
++      return GST_PAD_PROBE_HANDLED;
++    }
++  }
++  return GST_PAD_PROBE_OK;
++}
++
++static GstPadProbeReturn
++keyunit_pulled (GstPad *pad, GstPadProbeInfo *info, gpointer data)
++{
++  KeyUnitSeekState *state = data;
++  if (g_atomic_int_get (&state->after_seek)) {
++    if (g_atomic_int_get (&state->floor_published)
++        && GST_PAD_PROBE_INFO_OFFSET (info) < state->floor_after_pull)
++      g_atomic_int_inc (&state->expired_pulls);
++    g_atomic_int_inc (&state->seek_pulls);
++    if (state->interrupt_discovery) {
++      g_mutex_lock (&state->lock);
++      if (!state->release_pull) {
++        state->waiting_pull = TRUE;
++        g_cond_broadcast (&state->condition);
++        while (!state->release_pull)
++          g_cond_wait (&state->condition, &state->lock);
++      }
++      g_mutex_unlock (&state->lock);
++    }
++  }
++  return GST_PAD_PROBE_OK;
++}
++
++static GstPadProbeReturn
++keyunit_output (GstPad *pad, GstPadProbeInfo *info, gpointer data)
++{
++  KeyUnitSeekState *state = data;
++  if (g_atomic_int_get (&state->after_seek)) {
++    if (g_str_has_prefix (GST_PAD_NAME (pad), "video")) {
++      g_atomic_int_inc (&state->video_buffers);
++      if (!g_object_get_data (G_OBJECT (pad), "keyunit-first-output")) {
++        g_object_set_data (
++            G_OBJECT (pad), "keyunit-first-output", GINT_TO_POINTER (1));
++        g_atomic_int_inc (&state->video_streams);
++        GstMapInfo map;
++        gboolean idr = FALSE;
++        guint i;
++        fail_unless (gst_buffer_map (
++            GST_PAD_PROBE_INFO_BUFFER (info), &map, GST_MAP_READ));
++        for (i = 0; i + 3 < map.size; i++) {
++          if (map.data[i] == 0 && map.data[i + 1] == 0 && map.data[i + 2] == 1
++              && (map.data[i + 3] & 0x1f) == 5)
++            idr = TRUE;
++        }
++        gst_buffer_unmap (GST_PAD_PROBE_INFO_BUFFER (info), &map);
++        if (!idr)
++          g_atomic_int_set (&state->first_video_keyframe, FALSE);
++        else
++          g_atomic_int_compare_and_exchange (
++              &state->first_video_keyframe, -1, TRUE);
++      }
++    } else {
++      GstEvent *event = gst_pad_get_sticky_event (pad, GST_EVENT_SEGMENT, 0);
++      const GstSegment *segment;
++      fail_unless (event != NULL);
++      gst_event_parse_segment (event, &segment);
++      fail_unless_equals_int64 (segment->time, segment->start);
++      gst_event_unref (event);
++    }
++  }
++  return GST_PAD_PROBE_OK;
++}
++
++static void
++keyunit_decoded_output (
++    GstElement *sink, GstBuffer *buffer, GstPad *pad, gpointer data)
++{
++  KeyUnitSeekState *state = data;
++  if (state->check_au_timestamps) {
++    if (!g_atomic_int_get (&state->after_seek)) {
++      if (++state->initial_decoded_frames == 21)
++        state->initial_decoded_rap = GST_BUFFER_PTS (buffer);
++    } else if (!GST_CLOCK_TIME_IS_VALID (state->seek_decoded_rap))
++      state->seek_decoded_rap = GST_BUFFER_PTS (buffer);
++  }
++  g_mutex_lock (&state->lock);
++  if (state->restart_started
++      && !GST_CLOCK_TIME_IS_VALID (state->first_restart_pts))
++    state->first_restart_pts = GST_BUFFER_PTS (buffer);
++  if (!state->restart_started && !g_atomic_int_get (&state->after_seek)
++      && !GST_CLOCK_TIME_IS_VALID (state->first_initial_pts))
++    state->first_initial_pts = GST_BUFFER_PTS (buffer);
++  g_mutex_unlock (&state->lock);
++  if (g_atomic_int_get (&state->after_seek)
++      && !g_object_get_data (G_OBJECT (sink), "keyunit-decoded")) {
++    g_object_set_data (G_OBJECT (sink), "keyunit-decoded", GINT_TO_POINTER (1));
++    g_atomic_int_inc (&state->decoded_streams);
++  }
++}
++
++/* Compare the same RAP in uninterrupted parsing and after rewind. A PES PTS
++ * belongs to its first AU; later AUs must follow the parser's normal timestamp
++ * rules rather than an invented frame-rate clock in the demuxer. */
++static GstPadProbeReturn
++keyunit_parsed_output (GstPad *pad, GstPadProbeInfo *info, gpointer data)
++{
++  KeyUnitSeekState *state = data;
++  GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER (info);
++  if (!GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_DELTA_UNIT)) {
++    if (!g_atomic_int_get (&state->after_seek)) {
++      if (++state->initial_keyframes == 2) {
++        state->initial_rap_pts = GST_BUFFER_PTS (buffer);
++        state->initial_rap_dts = GST_BUFFER_DTS (buffer);
++      }
++    } else if (++state->seek_keyframes == 1) {
++      state->seek_rap_pts = GST_BUFFER_PTS (buffer);
++      state->seek_rap_dts = GST_BUFFER_DTS (buffer);
++    }
++  }
++  return GST_PAD_PROBE_OK;
++}
++
++static void
++keyunit_decoded_preroll (
++    GstElement *sink, GstBuffer *buffer, GstPad *pad, gpointer data)
++{
++  KeyUnitSeekState *state = data;
++  if (g_atomic_int_get (&state->after_seek))
++    state->seek_preroll_pts = GST_BUFFER_PTS (buffer);
++}
++
++static void
++keyunit_pad_added (GstElement *demux, GstPad *pad, gpointer data)
++{
++  KeyUnitSeekState *state = data;
++  GstElement *sink;
++  GstPad *sinkpad;
++  if (state->decoded) {
++    gboolean video = g_str_has_prefix (GST_PAD_NAME (pad), "video");
++    gchar *description = g_strdup_printf (
++        "queue max-size-time=%u max-size-bytes=1048576 max-size-buffers=0 ! %s "
++        "! "
++        "queue max-size-time=%u max-size-bytes=1048576 max-size-buffers=0 ! "
++        "fakesink name=output sync=false async=true signal-handoffs=true",
++        state->check_au_timestamps ? 1000000000 : 100000000,
++        video ? "h264parse name=parser ! avdec_h264 name=decoder max-threads=1"
++              : "aacparse ! avdec_aac",
++        state->check_au_timestamps ? 1000000000 : 100000000);
++    GError *error = NULL;
++    sink = gst_parse_bin_from_description (description, TRUE, &error);
++    fail_unless (error == NULL, "%s", error ? error->message : "");
++    fail_unless (sink != NULL);
++    if (video) {
++      GstElement *decoder = gst_bin_get_by_name (GST_BIN (sink), "decoder");
++      /* Match MediaCodec's requirement: framed delta AUs cannot decode before
++       * a sync point. Keep parsing them so AU timestamps remain unchanged. */
++      gst_video_decoder_set_needs_sync_point (
++          GST_VIDEO_DECODER (decoder), TRUE);
++      gst_object_unref (decoder);
++    }
++    if (video && state->check_au_timestamps) {
++      GstElement *parser = gst_bin_get_by_name (GST_BIN (sink), "parser");
++      GstPad *parsed = gst_element_get_static_pad (parser, "src");
++      gst_pad_add_probe (parsed, GST_PAD_PROBE_TYPE_BUFFER,
++          keyunit_parsed_output, state, NULL);
++      gst_object_unref (parsed);
++      gst_object_unref (parser);
++    }
++    if (video) {
++      GstElement *output = gst_bin_get_by_name (GST_BIN (sink), "output");
++      g_signal_connect (
++          output, "handoff", G_CALLBACK (keyunit_decoded_output), state);
++      g_signal_connect (output, "preroll-handoff",
++          G_CALLBACK (keyunit_decoded_preroll), state);
++      gst_object_unref (output);
++    }
++    g_free (description);
++  } else {
++    sink = gst_element_factory_make ("fakesink", NULL);
++    g_object_set (sink, "sync", FALSE, "async", FALSE, NULL);
++  }
++  gst_bin_add (GST_BIN (state->pipeline), sink);
++  sinkpad = gst_element_get_static_pad (sink, "sink");
++  fail_unless_equals_int (gst_pad_link (pad, sinkpad), GST_PAD_LINK_OK);
++  gst_object_unref (sinkpad);
++  gst_pad_add_probe (
++      pad, GST_PAD_PROBE_TYPE_BUFFER, keyunit_output, state, NULL);
++  if (g_str_has_prefix (GST_PAD_NAME (pad), "video")) {
++    gst_object_replace ((GstObject **)&state->video_pad, GST_OBJECT (pad));
++    g_atomic_int_inc (&state->video_pads);
++  }
++  fail_unless (gst_element_sync_state_with_parent (sink));
++}
++
++static void
++keyunit_hard_restart (KeyUnitSeekState *state, guint mode)
++{
++  GstSegment segment;
++  GstBus *bus = gst_element_get_bus (state->pipeline);
++  GstMessage *message;
++  if (mode == 2) {
++    gint64 deadline = g_get_monotonic_time () + 3 * G_TIME_SPAN_SECOND;
++    g_mutex_lock (&state->lock);
++    while (!state->waiting_pull
++           && g_cond_wait_until (&state->condition, &state->lock, deadline)) {
++    }
++    fail_unless (state->waiting_pull);
++    g_mutex_unlock (&state->lock);
++  }
++  fail_unless (
++      gst_pad_send_event (state->demux_sink, gst_event_new_flush_start ()));
++  g_mutex_lock (&state->lock);
++  state->release_pull = TRUE;
++  g_cond_broadcast (&state->condition);
++  g_mutex_unlock (&state->lock);
++  fail_unless (
++      gst_pad_send_event (state->demux_sink, gst_event_new_flush_stop (TRUE)));
++  fail_unless (
++      gst_pad_activate_mode (state->demux_sink, GST_PAD_MODE_PULL, FALSE));
++  g_atomic_int_set (&state->after_seek, FALSE);
++  g_mutex_lock (&state->lock);
++  state->restart_started = TRUE;
++  g_mutex_unlock (&state->lock);
++  /* A fresh upstream stream starts a new byte/timestamp epoch. Switch to
++   * push mode so the fixture uses only public pad APIs, without changing
++   * private pull-task offsets left at the old EOS. */
++  fail_unless (
++      gst_pad_activate_mode (state->demux_sink, GST_PAD_MODE_PUSH, TRUE));
++  fail_unless (gst_pad_send_event (
++      state->demux_sink, gst_event_new_stream_start ("hard-flush-restart")));
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  fail_unless (
++      gst_pad_send_event (state->demux_sink, gst_event_new_segment (&segment)));
++  {
++    gchar *contents;
++    gsize size;
++    GstBuffer *buffer;
++    fail_unless (
++        g_file_get_contents (state->fixture_path, &contents, &size, NULL));
++    buffer = gst_buffer_new_wrapped (contents, size);
++    GST_BUFFER_OFFSET (buffer) = 0;
++    fail_unless_equals_int (
++        gst_pad_chain (state->demux_sink, buffer), GST_FLOW_OK);
++    fail_unless (gst_pad_send_event (state->demux_sink, gst_event_new_eos ()));
++  }
++  {
++    gint64 deadline = g_get_monotonic_time () + 3 * G_TIME_SPAN_SECOND;
++    do {
++      gint64 remaining = deadline - g_get_monotonic_time ();
++      fail_unless (remaining > 0);
++      message = gst_bus_timed_pop_filtered (
++          bus, remaining * GST_USECOND, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
++      fail_unless (message != NULL, "hard-flushed timeline did not finish");
++      fail_unless_equals_int (GST_MESSAGE_TYPE (message), GST_MESSAGE_EOS);
++      gst_message_unref (message);
++    } while (!GST_CLOCK_TIME_IS_VALID (state->first_restart_pts));
++  }
++  fail_unless_equals_int64 (state->first_restart_pts, state->first_initial_pts);
++  gst_object_unref (bus);
++}
++
++static void
++do_test_tsdemux_retained_keyunit_preroll (const gchar *fixture,
++    gboolean decoded, gboolean missing_keyframe, guint64 floor_after_pull,
++    guint hard_flush_mode, gboolean seek_paused)
++{
++  KeyUnitSeekState state = {
++    0,
++  };
++  state.decoded = decoded;
++  state.seek_paused = seek_paused;
++  state.seek_preroll_pts = GST_CLOCK_TIME_NONE;
++  state.check_au_timestamps = g_str_has_suffix (fixture, "multiau.ts");
++  state.floor_after_pull = floor_after_pull;
++  state.interrupt_discovery = hard_flush_mode == 2;
++  state.first_restart_pts = state.first_initial_pts = GST_CLOCK_TIME_NONE;
++  state.initial_decoded_rap = state.seek_decoded_rap = GST_CLOCK_TIME_NONE;
++  g_mutex_init (&state.lock);
++  g_cond_init (&state.condition);
++  GstElement *source = gst_element_factory_make ("filesrc", NULL);
++  GstElement *demux = gst_element_factory_make ("tsdemux", NULL);
++  GstPad *srcpad = gst_element_get_static_pad (source, "src");
++  state.demux_sink = gst_element_get_static_pad (demux, "sink");
++  GstBus *bus;
++  GstMessage *message;
++  GstQuery *query;
++  gint64 start, stop;
++  GStatBuf statbuf;
++  gchar *path = g_build_filename (GST_TEST_FILES_PATH, fixture, NULL);
++  state.fixture_path = path;
++
++  fail_unless_equals_int (g_stat (path, &statbuf), 0);
++  state.size = statbuf.st_size;
++  state.first_video_keyframe = -1;
++  state.pipeline = gst_pipeline_new (NULL);
++  g_object_set (source, "location", path, NULL);
++  gst_bin_add_many (GST_BIN (state.pipeline), source, demux, NULL);
++  fail_unless (gst_element_link (source, demux));
++  g_signal_connect (demux, "pad-added", G_CALLBACK (keyunit_pad_added), &state);
++  gst_pad_add_probe (srcpad, GST_PAD_PROBE_TYPE_QUERY_UPSTREAM,
++      keyunit_retained_query, &state, NULL);
++  gst_pad_add_probe (srcpad,
++      GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_PULL, keyunit_pulled,
++      &state, NULL);
++  bus = gst_element_get_bus (state.pipeline);
++  fail_if (gst_element_set_state (state.pipeline, GST_STATE_PLAYING)
++           == GST_STATE_CHANGE_FAILURE);
++  message = gst_bus_timed_pop_filtered (
++      bus, 3 * GST_SECOND, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
++  fail_unless (message != NULL);
++  fail_unless_equals_int (GST_MESSAGE_TYPE (message), GST_MESSAGE_EOS);
++  gst_message_unref (message);
++  fail_unless (state.video_pad != NULL);
++
++  if (seek_paused) {
++    fail_if (gst_element_set_state (state.pipeline, GST_STATE_PAUSED)
++             == GST_STATE_CHANGE_FAILURE);
++    fail_unless_equals_int (
++        gst_element_get_state (state.pipeline, NULL, NULL, 3 * GST_SECOND),
++        GST_STATE_CHANGE_SUCCESS);
++  }
++  g_atomic_int_set (&state.after_seek, TRUE);
++  query = gst_query_new_buffering (GST_FORMAT_TIME);
++  fail_unless (gst_pad_query (state.video_pad, query));
++  gst_query_parse_buffering_range (query, NULL, &start, &stop, NULL);
++  gst_query_unref (query);
++  fail_unless (start > 0 && stop > start + GST_MSECOND);
++  fail_unless (gst_element_seek (state.pipeline, 1.0, GST_FORMAT_TIME,
++      GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT, GST_SEEK_TYPE_SET,
++      start + GST_MSECOND, GST_SEEK_TYPE_NONE, -1));
++  if (seek_paused) {
++    GstState current;
++    fail_unless_equals_int (
++        gst_element_get_state (state.pipeline, &current, NULL, 3 * GST_SECOND),
++        GST_STATE_CHANGE_SUCCESS);
++    fail_unless_equals_int (current, GST_STATE_PAUSED);
++    fail_unless_equals_int64 (
++        state.seek_preroll_pts, state.initial_decoded_rap);
++    fail_if (gst_element_set_state (state.pipeline, GST_STATE_PLAYING)
++             == GST_STATE_CHANGE_FAILURE);
++  }
++  if (hard_flush_mode == 2) {
++    keyunit_hard_restart (&state, hard_flush_mode);
++    goto finished;
++  }
++  message = gst_bus_timed_pop_filtered (
++      bus, 3 * GST_SECOND, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
++  fail_unless (message != NULL);
++  fail_unless_equals_int (GST_MESSAGE_TYPE (message),
++      missing_keyframe ? GST_MESSAGE_ERROR : GST_MESSAGE_EOS);
++  gst_message_unref (message);
++  fail_unless_equals_int (g_atomic_int_get (&state.expired_pulls), 0);
++  if (!missing_keyframe) {
++    fail_unless_equals_int (
++        g_atomic_int_get (&state.first_video_keyframe), TRUE);
++    fail_unless_equals_int (g_atomic_int_get (&state.video_streams),
++        g_atomic_int_get (&state.video_pads));
++    if (decoded)
++      fail_unless_equals_int (g_atomic_int_get (&state.decoded_streams),
++          g_atomic_int_get (&state.video_pads));
++  }
++
++  if (state.check_au_timestamps) {
++    fail_unless (state.initial_keyframes >= 2 && state.seek_keyframes >= 1);
++    g_print ("RAP uninterrupted pts=%" G_GUINT64_FORMAT
++             " dts=%" G_GUINT64_FORMAT " seek pts=%" G_GUINT64_FORMAT
++             " dts=%" G_GUINT64_FORMAT "\n",
++        state.initial_rap_pts, state.initial_rap_dts, state.seek_rap_pts,
++        state.seek_rap_dts);
++    fail_unless_equals_int64 (state.seek_rap_pts, state.initial_rap_pts);
++    fail_unless_equals_int64 (state.seek_rap_dts, state.initial_rap_dts);
++    g_print ("RAP decoded uninterrupted=%" G_GUINT64_FORMAT
++             " seek=%" G_GUINT64_FORMAT "\n",
++        state.initial_decoded_rap, state.seek_decoded_rap);
++    fail_unless (GST_CLOCK_TIME_IS_VALID (state.initial_decoded_rap));
++    fail_unless_equals_int64 (
++        state.seek_decoded_rap, state.initial_decoded_rap);
++  }
++  if (hard_flush_mode == 1)
++    keyunit_hard_restart (&state, hard_flush_mode);
++finished:
++  gst_element_set_state (state.pipeline, GST_STATE_NULL);
++  gst_object_unref (state.demux_sink);
++  g_cond_clear (&state.condition);
++  g_mutex_clear (&state.lock);
++  gst_object_unref (state.video_pad);
++  gst_object_unref (srcpad);
++  gst_object_unref (bus);
++  gst_object_unref (state.pipeline);
++  g_free (path);
++}
++
++GST_START_TEST (test_tsdemux_retained_keyunit_preroll)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit.ts", FALSE, FALSE, 0, 0, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_retained_keyunit_without_repeated_headers)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit-no-headers.ts", FALSE, FALSE, 0, 0, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_retained_keyunit_staggered_video)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit-staggered.ts", FALSE, FALSE, 0, 0, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_decoded_keyunit_staggered_video)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit-staggered.ts", TRUE, FALSE, 0, 0, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_decoded_keyunit_without_repeated_headers)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit-no-headers.ts", TRUE, FALSE, 0, 0, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_keyunit_missing_sync_is_bounded)
++{
++  /* This existing fixture has no IDR after its initial, expired one. */
++  do_test_tsdemux_retained_keyunit_preroll (
++      "test.ts", FALSE, TRUE, 0, 0, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_keyunit_discarded_prefix_can_expire)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit.ts", FALSE, FALSE, 31 * 188, 0, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_keyunit_replay_prefix_expires)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit.ts", FALSE, TRUE, 100000, 0, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_keyunit_hard_flush_after_replay)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit.ts", TRUE, FALSE, 0, 1, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_keyunit_hard_flush_during_discovery)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit.ts", TRUE, FALSE, 0, 2, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_keyunit_multiau_timestamps)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit-multiau.ts", TRUE, FALSE, 0, 0, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_keyunit_multiau_paused_preview)
++{
++  do_test_tsdemux_retained_keyunit_preroll (
++      "tsdemux-keyunit-multiau.ts", TRUE, FALSE, 0, 0, TRUE);
++}
++GST_END_TEST;
+ static Suite *
+ mpegtsdemux_suite (void)
+ {
+@@ -960,6 +1494,18 @@ mpegtsdemux_suite (void)
+   tcase_add_test (tc, test_tsdemux_initial_ring_has_no_time_window);
+   tcase_add_test (tc, test_tsdemux_buffering_survives_soft_flush);
+   tcase_add_test (tc, test_tsdemux_ring_seek_clamps_preroll);
++  tcase_add_test (tc, test_tsdemux_retained_keyunit_preroll);
++  tcase_add_test (tc, test_tsdemux_retained_keyunit_staggered_video);
++  tcase_add_test (tc, test_tsdemux_decoded_keyunit_staggered_video);
++  tcase_add_test (tc, test_tsdemux_decoded_keyunit_without_repeated_headers);
++  tcase_add_test (tc, test_tsdemux_keyunit_missing_sync_is_bounded);
++  tcase_add_test (tc, test_tsdemux_keyunit_discarded_prefix_can_expire);
++  tcase_add_test (tc, test_tsdemux_keyunit_replay_prefix_expires);
++  tcase_add_test (tc, test_tsdemux_keyunit_hard_flush_after_replay);
++  tcase_add_test (tc, test_tsdemux_keyunit_multiau_timestamps);
++  tcase_add_test (tc, test_tsdemux_keyunit_multiau_paused_preview);
++  tcase_add_test (tc, test_tsdemux_keyunit_hard_flush_during_discovery);
++  tcase_add_test (tc, test_tsdemux_retained_keyunit_without_repeated_headers);
+   tcase_add_test (tc, test_tsdemux_accurate_seek_target_expires);
+   tcase_add_test (tc, test_tsdemux_accurate_seek_waits_for_refill);
+   tcase_add_test (tc, test_tsdemux_ignore_pcr_rollover);
+diff --git a/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-fixtures.md b/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-fixtures.md
+new file mode 100644
+index 0000000..d335b39
+--- /dev/null
++++ b/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-fixtures.md
+@@ -0,0 +1,29 @@
++These synthetic MPEG-TS fixtures were generated for the retained KEY_UNIT tests.
++They contain solid-color 32x32 H.264 video at 10 fps and silent mono AAC at
++48 kHz / 16 kbit/s. Encoding uses FFmpeg/libx264, ultrafast, zerolatency,
++scene-cut detection disabled, and zero mux delay. They contain no third-party
++programme media. Test execution does not require FFmpeg.
++
++* tsdemux-keyunit.ts: eight seconds of black video, GOP length 20.
++* tsdemux-keyunit-no-headers.ts: the same transport stream, replacing every SPS
++  and PPS after the initial pair with a same-length Annex-B filler NAL. Transport
++  packet/PES lengths, PCR and presentation timestamps are unchanged. This tests
++  use of the already negotiated codec configuration after a soft flush.
++* tsdemux-keyunit-staggered.ts: ten seconds of black and white video streams,
++  GOP length 40. The first stream has IDRs at 0, 4 and 8 seconds; the second has
++  its initial IDR at 0, followed by forced IDRs at 1, 5 and 9 seconds. This tests
++  preroll when an earlier-ready stream could block discovery of a later RAP.
++* tsdemux-keyunit-multiau.ts: the first fixture with video PES starts 19/20,
++  39/40 and 59/60 removed (zero-based PES numbering). Their elementary data
++  remains in the preceding, open-ended video PES. Removed PES headers become TS
++  adaptation stuffing; PUSI is cleared and PCR/adaptation data is preserved.
++  Each resulting PES begins with two delta AUs followed by an IDR. Its supplied
++  PTS belongs to the first delta AU. The test compares normal parser/decoder
++  timestamps and paused preroll against uninterrupted playback, rather than
++  assigning that PTS to the later IDR or inventing a presentation clock.
++
++The multi-AU differential uses a one-second queue allowance, like the player's
++real audio branch, with a 1 MiB per-queue byte limit. A strict 100 ms allowance
++cannot preroll a PES requiring 300 ms of prerequisite interleaved audio without
++extra buffering, reordered delivery or loss. The separate staggered-video
++regression retains its 100 ms queues and the same byte limit.
+diff --git a/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-multiau.ts b/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-multiau.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ffce49b3fa97e876b0c9f6a619d8a9ea733cf58
+GIT binary patch
+literal 119380
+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
+zJ&)%0A+%0U^&XnrhtSxP>RS}IkDf!0vka!C1oRwomIF%$d-<-;gmMl!<Q~wWG#>c}
+zCA|-+dnVMm(cC_S#+KBj(A++R*6FEhqPcwtjV-BLpt#*ZP;Lm%uZj)f`BkwYJilrQ
+znqR$SG3e_i50o?1A@_g|p|MnTca*$3r1r0>hoQNB2#t%Wr=q!i2(1@WFF|p;1H<S!
+z<g{$4<1pLZkpXlLIm_cSgT9RHM>&Taa)!$g8cS7gMoI6Ej6-NFRechg+lSD&nEFCA
+zw-2FlG4%~-ZXZJ9V(R-*+&+2^IgS#Tw!+YJ$XUK74Epl@D)Kqx(0f3K&{(SaIh6E1
+zr0$tezl-MfAv7+g{sztMLuj3z`foJ1520}}O)eC-kDfzL+kza2>Ckh?S=qh}_VQg*
+z8u=V@=sloAXe?Dz5+%J4se2|gHPGBXgvORM&C%RGgx2Y4x}msz^c->=r5J66q34jZ
+zN^}hRGBOGI9CGMgnnP$jQZp1Ky$`8%dYUO{ZXZHpOPa-KZXZHpOPWn+ZXZHpOPUi=
+z-0mPKKZNHfrHAkwrSuS<qqLhPz`&{{GwAE46@`ccZDIF-4xzDB%>^iVbx7Tjp}8K-
+z?L%l>OmiQa+lSB^L(Q{jZXZJ9Vw!hQ-0r|IdJZ{lyBSzbcXwp42bJ&E8wP#({_Y@B
+z`3}7YbO?>5YQ9EE??dX249#C?ZXZJ9V%nT&ZXZHx47DXt+&+2^Io2|a)`HM;$XR_|
+z274K)ZHjshIryHqAvBh%t&Wo3htxVfZ8J2t520}}ZC5n6521B>+97CeA420|+Q}$x
+zA3cYh)<rp1^P%UEv&P*R^yPas>N(`#@_h)6rD_+Ur1v3p&xCd(n%jra*pl`HG`A0-
+zb$Z(K(cC_S#+J0#p}2kY9CEDXFRcZk=a91&<P7@q{UGW&<lyps2#rT-??p-PL+YLh
+g?K5a@A3|eG+PBf%K7`ikX}>~q`%oHN`ibmz0LC8X#sB~S
+
+literal 0
+HcmV?d00001
+
+diff --git a/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-no-headers.ts b/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-no-headers.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a3b5916b62af762c9d0f2ee91bb061822e0a4e9
+GIT binary patch
+literal 119380
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-staggered.ts b/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit-staggered.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..27da66e170a9b5a4846834556f2411879c6b6b79
+GIT binary patch
+literal 169952
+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
+ZY#xi|_8~MLX`X}T_8~MLX<m)&b^x_$D4PHP
+
+literal 0
+HcmV?d00001
+
+diff --git a/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit.ts b/subprojects/gst-plugins-bad/tests/files/tsdemux-keyunit.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee2ea02494aa2016bc41b25511d161fd6717783b
+GIT binary patch
+literal 119380
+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
+z97<!U-_YDXgvP~0S<&1+gw_~}ilDiD2#t%0Dx<i4^c->`OJwRQgPudq)Tc7o%Xd)=
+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
+
+literal 0
+HcmV?d00001
+
+-- 
+2.56.1
+

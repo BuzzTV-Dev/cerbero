@@ -1,0 +1,202 @@
+From 792658672bd07a4272c23850172ddce622dc1b88 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Tue, 8 Dec 2026 16:52:56 +0200
+Subject: [PATCH] souphttpsrc: honor retry limits for initial request failures
+
+---
+ .../ext/soup/gstsouphttpsrc.c                 | 18 +++--
+ .../ext/soup/gstsouphttpsrc.h                 |  2 +-
+ .../tests/check/elements/souphttpsrc.c        | 65 ++++++++++++++++++-
+ 3 files changed, 77 insertions(+), 8 deletions(-)
+
+diff --git a/subprojects/gst-plugins-good/ext/soup/gstsouphttpsrc.c b/subprojects/gst-plugins-good/ext/soup/gstsouphttpsrc.c
+index 1c19746..70dc533 100644
+--- a/subprojects/gst-plugins-good/ext/soup/gstsouphttpsrc.c
++++ b/subprojects/gst-plugins-good/ext/soup/gstsouphttpsrc.c
+@@ -1869,7 +1869,7 @@ gst_soup_http_src_parse_status (SoupMessage * msg, GstSoupHTTPSrc * src)
+             _("Secure connection setup failed."));
+         return GST_FLOW_ERROR;
+       case SOUP_STATUS_IO_ERROR:
+-        if (retry.max == -1 || retry.count < retry.max)
++        if (retry.max == -1 || retry.count <= (guint64) retry.max)
+           return GST_FLOW_CUSTOM_ERROR;
+         SOUP_HTTP_SRC_ERROR (src, msg, RESOURCE, READ,
+             _("A network error occurred, or the server closed the connection "
+@@ -1892,7 +1892,7 @@ gst_soup_http_src_parse_status (SoupMessage * msg, GstSoupHTTPSrc * src)
+   switch (status_code) {
+     case SOUP_STATUS_SERVICE_UNAVAILABLE:
+     case SOUP_STATUS_INTERNAL_SERVER_ERROR:
+-      if (retry.max == -1 || retry.count < retry.max) {
++      if (retry.max == -1 || retry.count <= (guint64) retry.max) {
+         return GST_FLOW_CUSTOM_ERROR;
+       }
+       /* Error out when retry_params.max is reached. */
+@@ -2177,7 +2177,7 @@ gst_soup_http_src_do_request (GstSoupHTTPSrc * src, const gchar * method)
+   SoupMessageHeaders *request_headers;
+ 
+   GST_OBJECT_LOCK (src);
+-  if (src->retry.count > src->retry.max) {
++  if (src->retry.max != -1 && src->retry.count > (guint64) src->retry.max) {
+     GST_DEBUG_OBJECT (src, "Max retries reached");
+     GST_OBJECT_UNLOCK (src);
+ 
+@@ -2189,8 +2189,14 @@ gst_soup_http_src_do_request (GstSoupHTTPSrc * src, const gchar * method)
+   GST_OBJECT_UNLOCK (src);
+ 
+   if (retry.count > 1 && retry.backoff_factor > 0.0) {
+-    gdouble backoff = MIN (retry.backoff_factor * (1 << (retry.count - 1)),
+-        retry.backoff_max);
++    gdouble backoff = MIN (retry.backoff_factor, retry.backoff_max);
++    guint64 exponent;
++
++    /* Stop as soon as the cap is reached. A signed shift overflows after 31
++     * failures, which also made unlimited retries lose their capped delay. */
++    for (exponent = 1; exponent < retry.count && backoff < retry.backoff_max;
++        exponent++)
++      backoff = MIN (backoff * 2.0, retry.backoff_max);
+ 
+     if (backoff > 0.0) {
+       gint64 end_time = g_get_monotonic_time () + (backoff * G_USEC_PER_SEC);
+@@ -2198,7 +2204,7 @@ gst_soup_http_src_do_request (GstSoupHTTPSrc * src, const gchar * method)
+ 
+       while (!g_cancellable_is_cancelled (src->cancellable)
+           && remaining_time > 0) {
+-        GST_INFO_OBJECT (src, "Backoff for %.2f seconds before retry %d",
++        GST_INFO_OBJECT (src, "Backoff for %.2f seconds before retry %" G_GUINT64_FORMAT,
+             backoff, retry.count);
+         g_mutex_lock (&src->retry.lock);
+         g_cond_wait_until (&src->retry.cond, &src->retry.lock, end_time);
+diff --git a/subprojects/gst-plugins-good/ext/soup/gstsouphttpsrc.h b/subprojects/gst-plugins-good/ext/soup/gstsouphttpsrc.h
+index 36607fb..4a567b5 100644
+--- a/subprojects/gst-plugins-good/ext/soup/gstsouphttpsrc.h
++++ b/subprojects/gst-plugins-good/ext/soup/gstsouphttpsrc.h
+@@ -47,7 +47,7 @@ typedef enum {
+ 
+ typedef struct {
+   gint max;
+-  gint count;            /* Number of retries since we received data */
++  guint64 count;         /* Attempts since we received data, including the first */
+ 
+   gdouble backoff_factor;
+   gdouble backoff_max;
+diff --git a/subprojects/gst-plugins-good/tests/check/elements/souphttpsrc.c b/subprojects/gst-plugins-good/tests/check/elements/souphttpsrc.c
+index 4322cd1..226624c 100644
+--- a/subprojects/gst-plugins-good/tests/check/elements/souphttpsrc.c
++++ b/subprojects/gst-plugins-good/tests/check/elements/souphttpsrc.c
+@@ -72,6 +72,14 @@ gboolean redirect = TRUE;
+ 
+ static const char **cookies = NULL;
+ 
++/* -2 keeps the ordinary test fixture's default settings. */
++static gint retry_limit = -2;
++static gint retry_requests;
++static gint retry_failures;
++static SoupStatus retry_status;
++static gdouble retry_backoff_factor;
++static gdouble retry_backoff_max = 60.0;
++
+ /* Variables for authentication tests */
+ static const char *user_id = NULL;
+ static const char *user_pw = NULL;
+@@ -154,6 +162,9 @@ run_test (gboolean use_https, const gchar * path, gint expected)
+       use_https ? "https" : "http", port, path);
+   fail_unless (url != NULL);
+   g_object_set (src, "location", url, NULL);
++  if (retry_limit != -2)
++    g_object_set (src, "retries", retry_limit, "retry-backoff-factor",
++        retry_backoff_factor, "retry-backoff-max", retry_backoff_max, NULL);
+   g_free (url);
+ 
+   if (use_https) {
+@@ -215,6 +226,10 @@ run_test (gboolean use_https, const gchar * path, gint expected)
+       rc = 401;
+     else if (g_str_has_suffix (err->message, "Found"))
+       rc = 302;
++    else if (g_str_has_suffix (err->message, "Service Unavailable"))
++      rc = 503;
++    else if (g_str_has_suffix (err->message, "Internal Server Error"))
++      rc = 500;
+     GST_INFO ("debug: %s", debug);
+     /* should not've gotten any output in case of a 40x error. Wait a bit
+      * to give the streaming thread a chance to push out a buffer and trigger
+@@ -239,6 +254,7 @@ run_test (gboolean use_https, const gchar * path, gint expected)
+      * it might be for lots of reasons (no network connection, whatever), we're
+      * not interested in those */
+     GST_DEBUG ("didn't manage to get data within 10 seconds, skipping test");
++    fail_unless (retry_limit == -2, "retry recovery produced no body");
+     res = TRUE;
+     goto done;
+   }
+@@ -478,6 +494,47 @@ GST_START_TEST (test_icy_stream)
+ 
+ GST_END_TEST;
+ 
++GST_START_TEST (test_http_retry_limits)
++{
++  const gint limits[] = { 0, 1, 3, -1 };
++  const SoupStatus statuses[] = { SOUP_STATUS_SERVICE_UNAVAILABLE,
++    SOUP_STATUS_INTERNAL_SERVER_ERROR, SOUP_STATUS_FORBIDDEN };
++  guint i, j;
++
++  for (i = 0; i < G_N_ELEMENTS (limits); i++) {
++    for (j = 0; j < G_N_ELEMENTS (statuses); j++) {
++      gint expected_requests;
++      retry_limit = limits[i];
++      retry_status = statuses[j];
++      retry_failures = 4;
++      retry_requests = 0;
++      expected_requests = retry_status == SOUP_STATUS_FORBIDDEN ? 1 :
++          retry_limit == -1 ? retry_failures + 1 : retry_limit + 1;
++      fail_unless (run_test (FALSE, "/retry", retry_limit == -1 &&
++              retry_status != SOUP_STATUS_FORBIDDEN ? 0 : retry_status));
++      fail_unless_equals_int (retry_requests, expected_requests);
++    }
++  }
++  /* One retry must recover from one failed request. */
++  retry_limit = 1;
++  retry_status = SOUP_STATUS_SERVICE_UNAVAILABLE;
++  retry_failures = 1;
++  retry_requests = 0;
++  fail_unless (run_test (FALSE, "/retry", 0));
++  fail_unless_equals_int (retry_requests, 2);
++  /* Exercise capped positive backoff beyond the signed-shift width. */
++  retry_limit = -1;
++  retry_failures = 40;
++  retry_requests = 0;
++  retry_backoff_factor = 0.0005;
++  retry_backoff_max = 0.002;
++  fail_unless (run_test (FALSE, "/retry", 0));
++  fail_unless_equals_int (retry_requests, 41);
++  retry_backoff_factor = 0.0;
++  retry_limit = -2;
++}
++GST_END_TEST;
++
+ static Suite *
+ souphttpsrc_suite (void)
+ {
+@@ -507,6 +564,8 @@ souphttpsrc_suite (void)
+   tcase_add_test (tc_chain, test_bad_user_digest_auth);
+   tcase_add_test (tc_chain, test_bad_password_digest_auth);
+   tcase_add_test (tc_chain, test_https);
++  tcase_add_test (tc_chain, test_http_retry_limits);
++  tcase_set_timeout (tc_chain, 30);
+ 
+   suite_add_tcase (s, tc_internet);
+   tcase_set_timeout (tc_internet, 250);
+@@ -530,7 +589,11 @@ do_get (SoupServerMessage * msg, const char *path)
+   uri = gst_soup_uri_to_string (soup_server_message_get_uri (msg));
+   GST_DEBUG ("request: \"%s\"", uri);
+ 
+-  if (!strcmp (path, "/301"))
++  if (!strcmp (path, "/retry")) {
++    retry_requests++;
++    if (retry_requests <= retry_failures)
++      status = retry_status;
++  } else if (!strcmp (path, "/301"))
+     status = SOUP_STATUS_MOVED_PERMANENTLY;
+   else if (!strcmp (path, "/302"))
+     status = SOUP_STATUS_MOVED_TEMPORARILY;
+-- 
+2.56.1
+

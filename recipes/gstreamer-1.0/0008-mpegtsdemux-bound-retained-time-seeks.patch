@@ -1,0 +1,298 @@
+From aeeea9117db246d1cc3fa1f4ecf65e1a27812082 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Mon, 7 Dec 2026 17:33:39 +0200
+Subject: [PATCH] mpegtsdemux: bound retained time seeks to advertised byte
+ ranges
+
+---
+ .../gst/mpegtsdemux/mpegtsbase.c              |  9 ++-
+ .../gst-plugins-bad/gst/mpegtsdemux/tsdemux.c | 75 ++++++++++++++++--
+ .../tests/check/elements/mpegtsdemux.c        | 76 ++++++++++++++++++-
+ 3 files changed, 150 insertions(+), 10 deletions(-)
+
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c
+index 6950ad2..1af614e 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c
+@@ -1767,8 +1767,15 @@ mpegts_base_loop (MpegTSBase * base)
+         base->last_seek_seqnum = gst_util_seqnum_next ();
+       }
+       ret = gst_pad_pull_range (base->sinkpad, base->seek_offset, length, &buf);
+-      if (G_UNLIKELY (ret != GST_FLOW_OK))
++      if (G_UNLIKELY (ret != GST_FLOW_OK)) {
++        if (ret < GST_FLOW_EOS) {
++          GST_ELEMENT_ERROR (base, STREAM, DEMUX,
++              ("Could not read MPEG-TS data during playback"),
++              ("offset=%" G_GUINT64_FORMAT " length=%u flow=%s",
++                  base->seek_offset, length, gst_flow_get_name (ret)));
++        }
+         goto error;
++      }
+       base->seek_offset += gst_buffer_get_size (buf);
+       ret = mpegts_base_chain (base->sinkpad, GST_OBJECT_CAST (base), buf);
+       if (G_UNLIKELY (ret != GST_FLOW_OK))
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+index e545cc2..3592fba 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+@@ -724,6 +724,65 @@ gst_ts_demux_get_timeshift_floor (GstTSDemux * demux,
+   return retained;
+ }
+ 
++/* Seek within an advertised retained interval using the same forward PCR
++ * mapping as BUFFERING. The ordinary inverse PCR estimate may extrapolate far
++ * beyond the ring when sparse PCR groups give a different local estimate. Keep that
++ * estimate for files and ahead-of-cache refetches only. */
++static gboolean
++gst_ts_demux_get_retained_seek_offset (GstTSDemux * demux,
++    GstClockTime requested, GstClockTime preroll, guint64 * offset)
++{
++  MpegTSBase *base = (MpegTSBase *) demux;
++  GstQuery *query = gst_query_new_buffering (GST_FORMAT_BYTES);
++  GstBufferingMode mode;
++  gboolean found = FALSE;
++  GstClockTime latest = GST_CLOCK_TIME_NONE;
++  guint i;
++
++  if (!gst_pad_peer_query (base->sinkpad, query))
++    goto done;
++  gst_query_parse_buffering_stats (query, &mode, NULL, NULL, NULL);
++  if (mode != GST_BUFFERING_TIMESHIFT)
++    goto done;
++
++  for (i = 0; i < gst_query_get_n_buffering_ranges (query); i++) {
++    gint64 start, stop;
++    GstClockTime time_start, time_stop;
++    guint64 low, high;
++
++    gst_query_parse_nth_buffering_range (query, i, &start, &stop);
++    if (!gst_ts_demux_buffering_range_to_time (demux, start, stop,
++            &time_start, &time_stop) || requested < time_start ||
++        requested > time_stop ||
++        (GST_CLOCK_TIME_IS_VALID (latest) && time_start <= latest))
++      continue;
++
++    low = MAX ((guint64) start, base->packetizer->refoffset);
++    high = stop - 1;
++    /* Find the last byte no later than the desired preroll, without crossing
++     * this interval's floor or its exclusive retained end. Searching through
++     * offset_to_ts also keeps this consistent if its PCR model is refined. */
++    while (low < high) {
++      guint64 middle = low + (high - low + 1) / 2;
++      GstClockTime time = mpegts_packetizer_offset_to_ts (base->packetizer,
++          middle, demux->program->pcr_pid);
++      if (!GST_CLOCK_TIME_IS_VALID (time))
++        break;
++      if (time <= preroll)
++        low = middle;
++      else
++        high = middle - 1;
++    }
++    *offset = low;
++    latest = time_start;
++    found = TRUE;
++  }
++
++done:
++  gst_query_unref (query);
++  return found;
++}
++
+ static gboolean
+ gst_ts_demux_srcpad_query (GstPad * pad, GstObject * parent, GstQuery * query)
+ {
+@@ -1228,9 +1287,10 @@ gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event)
+     else
+       target = 0;
+ 
+-    start_offset =
+-        mpegts_packetizer_ts_to_offset (base->packetizer, target,
+-        demux->program->pcr_pid);
++    if (!gst_ts_demux_get_retained_seek_offset (demux, seeksegment.start,
++            target, &start_offset))
++      start_offset = mpegts_packetizer_ts_to_offset (base->packetizer, target,
++          demux->program->pcr_pid);
+     if (G_UNLIKELY (start_offset == -1)) {
+       GST_WARNING_OBJECT (demux,
+           "Couldn't convert start position to an offset");
+@@ -4111,7 +4171,9 @@ gst_ts_demux_push_pending_data (GstTSDemux * demux, TSDemuxStream * stream,
+ 
+     if (!gst_ts_demux_get_timeshift_floor (demux, base->out_segment.start,
+             &seek_floor)) {
+-      GST_WARNING_OBJECT (stream->pad, "Accurate seek target left retained buffer");
++      GST_ELEMENT_ERROR (demux, STREAM, DEMUX,
++          ("Accurate seek target left the retained buffer"),
++          ("target=%" GST_TIME_FORMAT, GST_TIME_ARGS (base->out_segment.start)));
+       res = GST_FLOW_ERROR;
+       goto beach;
+     }
+@@ -4358,7 +4420,10 @@ gst_ts_demux_handle_packet (GstTSDemux * demux, TSDemuxStream * stream,
+   guint8 cc = FLAGS_CONTINUITY_COUNTER (packet->scram_afc_cc);
+ 
+   if (demux->keyframe_scan && packet->offset >= demux->keyframe_scan_end) {
+-    GST_WARNING_OBJECT (demux, "No sync point for every video in retained window");
++    GST_ELEMENT_ERROR (demux, STREAM, DEMUX,
++        ("Keyframe discovery crossed its retained byte limit"),
++        ("packet=%" G_GUINT64_FORMAT " end=%" G_GUINT64_FORMAT,
++            packet->offset, demux->keyframe_scan_end));
+     return GST_FLOW_ERROR;
+   }
+ 
+diff --git a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+index b17814a..04a3487 100644
+--- a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
++++ b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+@@ -25,6 +25,8 @@
+ #include <gst/check/gstharness.h>
+ #include <glib/gstdio.h>
+ 
++#include "../../../gst/mpegtsdemux/tsdemux.h"
++
+ #define PACKETSIZE 188
+ 
+ /* Output of the following pipeline, split into standard 188-bytes packets:
+@@ -952,6 +954,7 @@ typedef struct {
+   gint decoded_streams;
+   guint64 floor_after_pull;
+   gint seek_pulls;
++  guint64 first_seek_offset;
+   gint floor_published;
+   gint expired_pulls;
+   GstPad *demux_sink;
+@@ -1006,6 +1009,8 @@ keyunit_pulled (GstPad *pad, GstPadProbeInfo *info, gpointer data)
+ {
+   KeyUnitSeekState *state = data;
+   if (g_atomic_int_get (&state->after_seek)) {
++    if (!g_atomic_int_get (&state->seek_pulls))
++      state->first_seek_offset = GST_PAD_PROBE_INFO_OFFSET (info);
+     if (g_atomic_int_get (&state->floor_published)
+         && GST_PAD_PROBE_INFO_OFFSET (info) < state->floor_after_pull)
+       g_atomic_int_inc (&state->expired_pulls);
+@@ -1255,12 +1260,14 @@ keyunit_hard_restart (KeyUnitSeekState *state, guint mode)
+ static void
+ do_test_tsdemux_retained_keyunit_preroll_at (const gchar *fixture,
+     gboolean decoded, gboolean missing_keyframe, guint64 floor_after_pull,
+-    guint hard_flush_mode, gboolean seek_paused, gboolean seek_near_end)
++    guint hard_flush_mode, gboolean seek_paused, gboolean seek_near_end,
++    gboolean sparse_pcr_index)
+ {
+   KeyUnitSeekState state = {
+     0,
+   };
+   state.decoded = decoded;
++  state.first_seek_offset = G_MAXUINT64;
+   state.seek_paused = seek_paused;
+   state.seek_preroll_pts = GST_CLOCK_TIME_NONE;
+   state.check_au_timestamps = g_str_has_suffix (fixture, "multiau.ts");
+@@ -1305,6 +1312,48 @@ do_test_tsdemux_retained_keyunit_preroll_at (const gchar *fixture,
+   gst_message_unref (message);
+   fail_unless (state.video_pad != NULL);
+ 
++  if (sparse_pcr_index) {
++    /* Model a sparse index around a transport-rate change. Its two groups
++     * retain an overall eight-second span, but the tiny time gap between
++     * groups crosses many bytes. Extrapolating that gap to a target inside
++     * the second group overshoots the complete retained file. */
++    MpegTSPacketizer2 *packetizer = ((MpegTSBase *) demux)->packetizer;
++    MpegTSPCR *table;
++    PCROffsetGroup *first, *last;
++    GList *node;
++    fail_unless_equals_int (gst_element_set_state (state.pipeline,
++            GST_STATE_PAUSED), GST_STATE_CHANGE_SUCCESS);
++    g_mutex_lock (&packetizer->group_lock);
++    table = packetizer->observations[
++        packetizer->pcrtablelut[((GstTSDemux *) demux)->program->pcr_pid]];
++    fail_unless (table != NULL && table->groups != NULL);
++    first = table->groups->data;
++    fail_unless (first->nb_allocated >= 2);
++    for (node = table->groups->next; node; node = node->next) {
++      PCROffsetGroup *group = node->data;
++      g_free (group->values);
++      g_free (group);
++    }
++    g_list_free (table->groups->next);
++    table->groups->next = NULL;
++    first->flags = PCR_GROUP_FLAG_CLOSED;
++    first->pcr_offset = 0;
++    first->last_value = 1;
++    first->values[1].pcr = 3 * PCR_SECOND;
++    first->values[1].offset = PACKETSIZE;
++    last = g_new0 (PCROffsetGroup, 1);
++    last->first_offset = state.size / 2;
++    last->first_pcr = first->first_pcr + 3 * PCR_SECOND + PCR_MSECOND;
++    last->pcr_offset = 3 * PCR_SECOND + PCR_MSECOND;
++    last->nb_allocated = 2;
++    last->values = g_new0 (PCROffset, 2);
++    last->last_value = 1;
++    last->values[1].pcr = 5 * PCR_SECOND - PCR_MSECOND;
++    last->values[1].offset = state.size - last->first_offset;
++    table->groups = g_list_append (table->groups, last);
++    memset (table->current, 0, sizeof (*table->current));
++    g_mutex_unlock (&packetizer->group_lock);
++  }
+   if (seek_paused) {
+     fail_if (gst_element_set_state (state.pipeline, GST_STATE_PAUSED)
+              == GST_STATE_CHANGE_FAILURE);
+@@ -1324,6 +1373,9 @@ do_test_tsdemux_retained_keyunit_preroll_at (const gchar *fixture,
+       GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT, GST_SEEK_TYPE_SET,
+       seek_near_end ? stop - GST_MSECOND : start + GST_MSECOND,
+       GST_SEEK_TYPE_NONE, -1));
++  if (sparse_pcr_index)
++    fail_if (gst_element_set_state (state.pipeline, GST_STATE_PLAYING)
++        == GST_STATE_CHANGE_FAILURE);
+   if (seek_paused) {
+     GstState current;
+     fail_unless_equals_int (
+@@ -1346,7 +1398,13 @@ do_test_tsdemux_retained_keyunit_preroll_at (const gchar *fixture,
+       missing_keyframe ? GST_MESSAGE_ERROR : GST_MESSAGE_EOS);
+   gst_message_unref (message);
+   fail_unless_equals_int (g_atomic_int_get (&state.expired_pulls), 0);
+-  if (!missing_keyframe) {
++  if (sparse_pcr_index) {
++    fail_unless (g_atomic_int_get (&state.seek_pulls) > 0);
++    fail_unless (state.first_seek_offset < state.size,
++        "seek offset %" G_GUINT64_FORMAT " exceeds retained end %" G_GUINT64_FORMAT,
++        state.first_seek_offset, state.size);
++  }
++  if (!missing_keyframe && !sparse_pcr_index) {
+     fail_unless_equals_int (
+         g_atomic_int_get (&state.first_video_keyframe), TRUE);
+     fail_unless_equals_int (g_atomic_int_get (&state.video_streams),
+@@ -1392,7 +1450,7 @@ do_test_tsdemux_retained_keyunit_preroll (const gchar *fixture,
+     guint hard_flush_mode, gboolean seek_paused)
+ {
+   do_test_tsdemux_retained_keyunit_preroll_at (fixture, decoded,
+-      missing_keyframe, floor_after_pull, hard_flush_mode, seek_paused, FALSE);
++      missing_keyframe, floor_after_pull, hard_flush_mode, seek_paused, FALSE, FALSE);
+ }
+ 
+ GST_START_TEST (test_tsdemux_retained_keyunit_near_live_edge)
+@@ -1400,7 +1458,16 @@ GST_START_TEST (test_tsdemux_retained_keyunit_near_live_edge)
+   /* The retained end follows the last RAP. No future IDR is retained yet,
+    * but the preceding GOP still supplies playable video for Go Live. */
+   do_test_tsdemux_retained_keyunit_preroll_at (
+-      "tsdemux-keyunit-staggered.ts", TRUE, FALSE, 0, 0, FALSE, TRUE);
++      "tsdemux-keyunit-staggered.ts", TRUE, FALSE, 0, 0, FALSE, TRUE, FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_tsdemux_retained_seek_sparse_pcr_index)
++{
++  /* The constructed index tests byte bounds, not decoded timestamp fidelity.
++   * The other fixture regressions compare real decoded RAPs and timestamps. */
++  do_test_tsdemux_retained_keyunit_preroll_at (
++      "tsdemux-keyunit.ts", FALSE, FALSE, 0, 0, FALSE, TRUE, TRUE);
+ }
+ GST_END_TEST;
+ 
+@@ -1517,6 +1584,7 @@ mpegtsdemux_suite (void)
+   tcase_add_test (tc, test_tsdemux_ring_seek_clamps_preroll);
+   tcase_add_test (tc, test_tsdemux_retained_keyunit_preroll);
+   tcase_add_test (tc, test_tsdemux_retained_keyunit_near_live_edge);
++  tcase_add_test (tc, test_tsdemux_retained_seek_sparse_pcr_index);
+   tcase_add_test (tc, test_tsdemux_retained_keyunit_staggered_video);
+   tcase_add_test (tc, test_tsdemux_decoded_keyunit_staggered_video);
+   tcase_add_test (tc, test_tsdemux_decoded_keyunit_without_repeated_headers);
+-- 
+2.56.1
+

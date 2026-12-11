@@ -78,10 +78,16 @@ for abi in ${ABIS}; do
         case "${plugin}" in ''|\#*) continue ;; esac
         archive="${STAGE}/${abi}/lib/gstreamer-1.0/libgst${plugin}.a"
         if [ ! -f "${archive}" ] || ! grep -qaF "${element}" "${archive}"; then
-            echo "ERROR: ${abi} ${plugin} has no ${element} element" >&2
+            echo "ERROR: ${abi} ${plugin} has no ${element} element/capability" >&2
             status=1
         fi
     done < "${ELEMENTS_FILE}"
+    # This inherited source capability lives in gstbase, not a plugin archive.
+    archive="${STAGE}/${abi}/lib/libgstbase-1.0.a"
+    if [ ! -f "${archive}" ] || ! grep -qaF "buzztv-max-blocksize" "${archive}"; then
+        echo "ERROR: ${abi} gstbase has no buzztv-max-blocksize capability" >&2
+        status=1
+    fi
     count=$(find "${STAGE}/${abi}/lib/gstreamer-1.0" -maxdepth 1 -name '*.a' 2>/dev/null | wc -l)
     echo "${abi}: ${count} plugins"
 done
