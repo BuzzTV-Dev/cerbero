@@ -127,6 +127,8 @@ jobs:
             grep -v '^#' ci/buzztv/required-elements.txt | grep -v '^$' | while read -r p e; do
               echo "$e" >> "$work/$abi/lib/gstreamer-1.0/libgst$p.a"
             done
+            # The source block-size capability lives in gstbase rather than a plugin.
+            echo 'buzztv-max-blocksize' > "$work/$abi/lib/libgstbase-1.0.a"
             tar -cf "$work/$abi.tar" -C "$work/$abi" .
           done
 
