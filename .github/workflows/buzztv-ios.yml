@@ -33,7 +33,7 @@ jobs:
   build:
     name: ios-universal ${{ matrix.slice }}
     # Cross-compilation needs Xcode, not an arm64 host. Reserve scarce arm64 runners for the runtime probe.
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 340
     strategy:
       fail-fast: false
@@ -162,7 +162,7 @@ jobs:
   assemble:
     name: assemble ios-universal
     needs: build
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     outputs:
       version: ${{ steps.bundle.outputs.version }}
     steps:
