@@ -931,3 +931,27 @@ This does not prove a successful actual framework link or runtime acceptance.
 Native patches, package version and production app pins/defaults are unchanged.
 The old device and simulator jobs both subsequently failed; a corrected
 non-publishing workflow is required for actual iOS acceptance.
+
+## 21. Push-mode seek segment in tsdemux (trial 1.28.9.12)
+
+Patch 0016 fixes a race in upstream's `tsdemux`, seen on a Pixel 4a in catch-up
+playback. A seek marks each stream for a new segment before the BYTES seek
+reaches upstream, whose flush is what stops the streaming thread. Old data that
+the thread pushes in between uses up the marks, and the flush drops the segment
+it sent. Playback then goes on from the right picture with its position counted
+from zero, and the log says "Internal data flow problem" or "Got data flow
+before segment event". The patch keeps what the seek armed and arms it again as
+the flush ends.
+
+Host checks, against system GStreamer 1.28.10:
+
+- The `mpegtsdemux` check suite passes, 33 of 33, with a new test that pushes old
+  data between the TIME seek and its flush. Without the patch that test fails.
+- 300 random seeks in a 300-second MPEG-TS file, each sent as soon as the last
+  one prerolled: 112 to 161 positions lost without the patch, 1 with it. That one
+  is the first seek of the run. It lands 14 seconds early with and without the
+  patch.
+- The 16 patches apply to upstream 75048ece and give tree
+  `3cb8e29d91223b90b8d7d7ffc6de3b4ca2a1c442`.
+
+Production app pins and defaults are unchanged.
