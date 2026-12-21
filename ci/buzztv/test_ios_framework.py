@@ -30,6 +30,19 @@ class FrameworkBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Missing SDK archive'):
                 framework.link_inputs(['-lssl'], prefix)
 
+    def test_ffmpeg_archives_are_linked_on_demand(self):
+        # Each FFmpeg library has its own copy of shared tables; force-loading
+        # them all fails with duplicate symbols.
+        names = ['libgstlibav.a', 'libavcodec.a', 'libavformat.a', 'libavutil.a',
+                 'libavfilter.a', 'libswresample.a', 'libswscale.a', 'libavif.a']
+        options = framework.archive_linker_options([Path('/sdk/lib') / name for name in names])
+        forced = [option for before, option in zip(options[1:], options[2:])
+                  if option != '-force_load' and before == '-Xlinker' and option.endswith('.a')]
+        self.assertEqual(forced, ['/sdk/lib/libgstlibav.a', '/sdk/lib/libavif.a'])
+        self.assertEqual([option for option in options if option.endswith('.a')],
+                         ['/sdk/lib/' + name for name in names])
+        self.assertEqual(options.count('-force_load'), 2)
+
     def test_sqlite_links_from_the_target_sdk_unless_packaged(self):
         with tempfile.TemporaryDirectory() as directory:
             prefix = Path(directory)

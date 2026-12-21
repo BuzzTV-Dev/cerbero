@@ -16,6 +16,7 @@ NAME = 'BuzztvGStreamer'
 # when the target SDK closure ships its own implementation.
 SYSTEM_LIBS = {'c', 'm', 'dl', 'z', 'bz2', 'iconv', 'resolv', 'c++', 'objc',
                'System', 'compression', 'sqlite3'}
+FFMPEG_ARCHIVE = re.compile(r'lib(av(codec|device|filter|format|util)|sw(resample|scale)|postproc)\.a')
 
 
 def link_inputs(tokens, prefix, sdk=None):
@@ -61,6 +62,23 @@ def link_inputs(tokens, prefix, sdk=None):
         else:
             raise ValueError(f'Unrecognized dependency linker option: {token}')
     return archives, options
+
+
+def archive_linker_options(archives):
+    """Force-load every archive but FFmpeg's, which the linker reads on demand.
+
+    FFmpeg's libraries carry private copies of each other's tables (golomb,
+    log2, half2float, ...), so loading every object of them all defines those
+    twice. None of our exported API is in them, and gst-libav, which is
+    force-loaded, refers to what it needs.
+    """
+    options = []
+    for archive in archives:
+        if FFMPEG_ARCHIVE.fullmatch(archive.name):
+            options.append(str(archive))
+        else:
+            options.extend(['-Xlinker', '-force_load', '-Xlinker', str(archive)])
+    return options
 
 
 def runtime_linker_options(options, sdk):
@@ -144,8 +162,7 @@ def build(args):
     command = [*compiler, '-dynamiclib', '-o', str(framework / NAME), str(obj),
                '-Xlinker', '-install_name', '-Xlinker', f'@rpath/{NAME}.framework/{NAME}',
                '-Xlinker', '-exported_symbols_list', '-Xlinker', str(export_file)]
-    for archive in archives:
-        command.extend(['-Xlinker', '-force_load', '-Xlinker', str(archive)])
+    command.extend(archive_linker_options(archives))
     subprocess.run([*command, *runtime_linker_options(options, sdk)], check=True)
     description = output(['file', str(framework / NAME)])
     if 'dynamically linked shared library' not in description:

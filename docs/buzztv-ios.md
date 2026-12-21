@@ -3,7 +3,8 @@
 The `buzztv-ios.yml` workflow builds the private `buzztv-1.28` patch series for iOS arm64 and arm64 Simulator.
 It builds the Android SDK dependency categories plus the Apple media/audio plugins, then selects the mobile
 plugin manifest in `ci/buzztv/ios-plugins.txt`. Recorder muxers, teletext and Android/GL outputs are not registered.
-The static archive closure is force-loaded into one dynamic framework per slice. The install name is
+The static archive closure is force-loaded into one dynamic framework per slice, except FFmpeg's libraries, which
+carry private copies of each other's tables and so can only be linked on demand. The install name is
 `@rpath/BuzztvGStreamer.framework/BuzztvGStreamer`. Static plugins and the OpenSSL GIO module register through
 `buzztv_gst_register_static_plugins()` after `gst_init`; repeated calls are safe.
 
