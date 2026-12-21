@@ -955,3 +955,29 @@ Host checks, against system GStreamer 1.28.10:
   `3cb8e29d91223b90b8d7d7ffc6de3b4ca2a1c442`.
 
 Production app pins and defaults are unchanged.
+
+## 22. MPEG-TS estimates after seeks (trial 1.28.9.13)
+
+Patch 0017 fixes two more upstream faults in `mpegtsdemux`, found on the same
+phone. Skipping back 10 seconds and then forward 30 in a catch-up programme ended
+it, and the app went on to live.
+
+- The first PAT after a seek became the reference offset, while the PCRs seen
+  before the seek were kept. The 300-second fixture then claimed to last 20210
+  seconds.
+- `ts_to_offset` measured between neighbouring groups of PCRs. Seeks leave groups
+  that overlap, whose negative gap wrapped: the seek asked for byte 881002637 of a
+  28876988-byte file.
+
+The reference offset now lives as long as the observations, and a seek uses the
+closest observation on either side of its target, wherever it is in the list.
+Past the last one it uses the bitrate of everything up to it.
+
+Host checks: the `mpegtsdemux` suite passes, 34 of 34. The new test fails with
+either half of the fix taken out. The 17 patches apply to upstream 75048ece and
+give tree `28b5d5f4dbd4476e5bcba5dcd3eb0a73e6d3e1fd`.
+
+On a Pixel 4a, with this demuxer linked into the 1.28.9.11 SDK (arm64 only): ten
+PiP skips in a row and eight time bar seeks in catch-up land where they should,
+and four seeks in the live buffer show pictures as old as the player says.
+Without the two patches the same skips lost the position or ended the programme.
