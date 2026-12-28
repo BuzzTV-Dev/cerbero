@@ -1041,6 +1041,12 @@ two were in. With all three there were 7206 stops without a hang, and 2407 more 
 a build with random pauses added to the stream's stop. The abort itself was not
 reproduced on the host, so that 0019 cures it is an inference from the code.
 
+The Android SDK is built, not published (run 52374678135), and both ABIs hold the
+patches. On an API 35 emulator with arm64 translation it made 4825 quick stops, and
+BuzzTV's mobile app changed live channels and sought in an HLS film with it. The
+hangs did not show there with 1.28.9.14 either, in some 23000 stops, so that is a
+regression check, not proof of the fix.
+
 The 21 patches apply to upstream 75048ece and give tree
 `5824e6b717f524228d18fc5a4225584eca67abd6`.
 
