@@ -32,7 +32,8 @@ def verify(bundle):
             raise ValueError(description)
         exports = {line.split()[-1] for line in subprocess.check_output(
             ['xcrun', 'nm', '-gU', str(binary)], text=True).splitlines() if line.split()}
-        allowed = set(framework_tools.api_exports(exports))
+        allowed = set(framework_tools.api_exports(
+            exports, framework_tools.declared_underscore_api(folder / 'Headers/gst')))
         if exports != allowed or '_buzztv_gst_register_static_plugins' not in exports:
             raise ValueError(f'Unexpected public symbols: {exports - allowed}')
         commands = subprocess.check_output(['xcrun', 'otool', '-l', str(binary)], text=True)
@@ -41,9 +42,11 @@ def verify(bundle):
         if not re.search(r'\bplatform\s+' + str(expected) + r'\b', commands):
             raise ValueError(f'Mach-O build platform does not match XCFramework slice: {entry}')
         for required in ('Headers/BuzztvGStreamer.h', 'Headers/gst/gst.h', 'Headers/glib.h',
-                         'Headers/glibconfig.h', 'Resources/cacert.pem', 'Resources/licenses'):
+                         'Headers/glibconfig.h', 'cacert.pem', 'licenses'):
             if not (folder / required).exists():
                 raise ValueError(f'Missing framework content: {folder / required}')
+        if (folder / 'Resources').exists():
+            raise ValueError(f'iOS refuses to install a framework with a Resources folder: {folder}')
         receipts.append({'variant': entry.get('SupportedPlatformVariant', 'device'),
                          'file': description.strip(), 'public_symbols': len(exports)})
     print(json.dumps({'passed': True, 'slices': receipts}, indent=2))

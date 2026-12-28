@@ -191,10 +191,10 @@ def build(args):
         '#ifdef __cplusplus\nextern "C" {\n#endif\n'
         'void buzztv_gst_register_static_plugins(void);\n'
         '#ifdef __cplusplus\n}\n#endif\n')
-    resources = framework / 'Resources'
-    resources.mkdir()
-    shutil.copyfile(prefix / 'etc/ssl/certs/ca-certificates.crt', resources / 'cacert.pem')
-    shutil.copytree(prefix / 'share/licenses', resources / 'licenses')
+    # At the top level: iOS takes a framework with a Resources folder for a macOS one, looks for its
+    # Info.plist in there, and refuses to install the app.
+    shutil.copyfile(prefix / 'etc/ssl/certs/ca-certificates.crt', framework / 'cacert.pem')
+    shutil.copytree(prefix / 'share/licenses', framework / 'licenses')
     with (framework / 'Info.plist').open('wb') as stream:
         plistlib.dump({'CFBundleIdentifier': 'tv.buzztv.GStreamer', 'CFBundleName': NAME,
                       'CFBundleExecutable': NAME, 'CFBundlePackageType': 'FMWK',
