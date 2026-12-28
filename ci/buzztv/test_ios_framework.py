@@ -129,6 +129,17 @@ visibility.o:
                    '__gst_plugin_private', '__g_internal_helper', '__ZN3foo3barEv']
         self.assertEqual(framework.api_exports(symbols), sorted(symbols[:5]))
 
+    def test_underscore_api_is_exported_only_when_a_header_declares_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            header = Path(directory) / 'gst' / 'gstinfo.h'
+            header.parent.mkdir()
+            header.write_text('GST_API\nGstDebugCategory *_gst_debug_category_new (const gchar * name);\n'
+                              'GST_API GType _gst_caps_type;\n')
+            declared = framework.declared_underscore_api(directory)
+        symbols = ['_gst_init', '__gst_debug_category_new', '__gst_caps_type', '__gst_plugin_private']
+        self.assertEqual(framework.api_exports(symbols, declared),
+                         ['__gst_caps_type', '__gst_debug_category_new', '_gst_init'])
+
 
 if __name__ == '__main__':
     unittest.main()

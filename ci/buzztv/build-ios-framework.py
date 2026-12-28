@@ -99,9 +99,19 @@ def public_symbols(nm_output):
                    and not any(marker in line for marker in ('private external', 'non-external', '(undefined)'))})
 
 
-def api_exports(symbols):
+def declared_underscore_api(include):
+    """Mach-O names of the API GStreamer's headers declare with a leading underscore.
+
+    Its macros and bindings use it: _gst_debug_category_new, _gst_caps_type and the like."""
+    declaration = re.compile(r'\b(_gst_[a-z0-9_]+)\s*[(;]')
+    return {'_' + name for header in Path(include).rglob('*.h')
+            for name in declaration.findall(header.read_text(errors='replace'))}
+
+
+def api_exports(symbols, declared=()):
     return sorted({symbol for symbol in symbols
                    if (symbol.startswith(('_gst_', '_g_', '_glib_'))
+                       or symbol in declared
                        or symbol == '_buzztv_gst_register_static_plugins')
                    and not re.fullmatch(r'_gst_plugin_.+_(get_desc|register)', symbol)
                    and not re.fullmatch(r'_g_io_[A-Za-z0-9]+_(load|query|unload)', symbol)})
@@ -111,11 +121,11 @@ def output(args, **kwargs):
     return subprocess.check_output(args, text=True, **kwargs).strip()
 
 
-def archive_api_exports(archives, registration):
+def archive_api_exports(archives, registration, declared=()):
     # Rust archives can carry LLVM IR alongside their Mach-O code. Xcode's
     # LLVM reader can be older than rustc; export only native definitions.
     symbols = output(['xcrun', 'nm', '--no-llvm-bc', '-m', *map(str, archives), str(registration)])
-    return api_exports(public_symbols(symbols))
+    return api_exports(public_symbols(symbols), declared)
 
 
 def build(args):
@@ -153,8 +163,9 @@ def build(args):
         + '    g_once_init_leave(&initialized, 1);\n  }\n}\n')
     obj = work / 'register.o'
     subprocess.run([*compiler, *cflags, '-fPIC', '-c', str(registration), '-o', str(obj)], check=True)
-    exports = archive_api_exports(archives, obj)
-    required = {'_gst_init', '_gst_element_factory_find', '_g_object_unref', '_buzztv_gst_register_static_plugins'}
+    exports = archive_api_exports(archives, obj, declared_underscore_api(prefix / 'include/gstreamer-1.0/gst'))
+    required = {'_gst_init', '_gst_element_factory_find', '_g_object_unref', '_buzztv_gst_register_static_plugins',
+                '__gst_debug_category_new', '__gst_caps_type'}
     if not required.issubset(exports):
         raise ValueError(f'Missing required public symbols: {required.difference(exports)}')
     export_file = work / 'exports.txt'
