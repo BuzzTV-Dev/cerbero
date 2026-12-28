@@ -1016,3 +1016,32 @@ seeks in catch-up to 85.3, 152.8 and 293.0 s first landed at 77.2, 139.6 and
 then show the time the player says.
 
 Production app pins and defaults are unchanged.
+
+## 24. Stopping an HLS or DASH stream (trial 1.28.9.15)
+
+Stopping `hlsdemux2` while it downloads could hang for good, and once aborted the
+app: `download_request_set_uri: assertion failed: (request->in_use == FALSE)`, seen
+in the iOS simulator while changing channels quickly. The code is shared by every
+platform, and upstream's 1.28 and main branches have it too.
+
+- **0019.** PAUSED to READY stopped the streams without the scheduler lock, while
+  the scheduler thread ran their callbacks. The two could wait for each other's
+  lock. They also changed the same request and state, which is the likely cause of
+  the abort. The streams are now stopped with the lock held. A thread waiting for a
+  stream to be prepared has let go of it, so it is still woken up.
+- **0020.** The download thread's quit was lost if it came before the thread had
+  started its loop, and joining the thread then never returned.
+- **0021.** The output task could start waiting for data after flushing had begun,
+  and joining it then never returned.
+
+Host check: many short plays of a live HLS channel at once, each stopped after 5 to
+150 ms, for 45 seconds. Without the patches the plugin hangs within the first
+hundred stops or so, in the ways 0019 and 0020 describe; 0021's was seen once those
+two were in. With all three there were 7206 stops without a hang, and 2407 more in
+a build with random pauses added to the stream's stop. The abort itself was not
+reproduced on the host, so that 0019 cures it is an inference from the code.
+
+The 21 patches apply to upstream 75048ece and give tree
+`5824e6b717f524228d18fc5a4225584eca67abd6`.
+
+Production app pins and defaults are unchanged.
