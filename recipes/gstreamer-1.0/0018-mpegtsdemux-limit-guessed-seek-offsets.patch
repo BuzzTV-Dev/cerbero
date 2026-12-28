@@ -1,0 +1,192 @@
+From 47769a0a7a75278514c2e3de47a853e39e4a0c55 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Mon, 28 Dec 2026 19:22:39 +0200
+Subject: [PATCH] mpegtsdemux: don't guess past the end of the stream in push
+ mode seeks
+
+A seek past every observation goes by the bitrate so far. Right after
+opening that is the bitrate of the first moments. When those are busier
+than the rest, the offset for a time well inside the stream lies past its
+end, and the seek ends playback instead of landing anywhere.
+
+Keep such a guess out of the last eighth of what has not been seen yet.
+The PCRs read where it lands then make the next seek a good one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../gst/mpegtsdemux/mpegtspacketizer.c        | 37 +++++++++++++
+ .../gst/mpegtsdemux/mpegtspacketizer.h        |  3 ++
+ .../gst-plugins-bad/gst/mpegtsdemux/tsdemux.c |  8 +++
+ .../tests/check/elements/mpegtsdemux.c        | 54 ++++++++++++++++++-
+ 4 files changed, 101 insertions(+), 1 deletion(-)
+
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
+index 6163ced161..131e415c3b 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
+@@ -2568,6 +2568,43 @@ mpegts_packetizer_ts_to_offset (MpegTSPacketizer2 * packetizer,
+   return res;
+ }
+ 
++/* An offset for a time after every observation is a guess. Keep it out of the last
++ * eighth of what is left of the stream: near or past the end there may be nothing
++ * to read, and wherever else it lands, the next one is better. */
++guint64
++mpegts_packetizer_limit_guess (MpegTSPacketizer2 * packetizer,
++    guint64 offset, gint64 size, guint16 pcr_pid)
++{
++  MpegTSPCR *pcrtable;
++  PCROffsetCurrent *current;
++  guint64 seen = 0;
++  GList *tmp;
++
++  PACKETIZER_GROUP_LOCK (packetizer);
++  pcrtable = get_pcr_table (packetizer, pcr_pid);
++  current = pcrtable->current;
++  for (tmp = pcrtable->groups; tmp; tmp = tmp->next) {
++    PCROffsetGroup *group = tmp->data;
++    guint64 last = group->values[group->last_value].offset;
++
++    if (current && current->group == group)
++      last = MAX (last, current->pending[current->last].offset);
++    seen = MAX (seen, group->first_offset + last);
++  }
++  PACKETIZER_GROUP_UNLOCK (packetizer);
++
++  if (size > 0 && (guint64) size > seen && offset > seen) {
++    guint64 limit = (guint64) size - ((guint64) size - seen) / 8;
++
++    if (offset > limit) {
++      GST_DEBUG ("Limiting offset %" G_GUINT64_FORMAT " to %" G_GUINT64_FORMAT,
++          offset, limit);
++      offset = limit;
++    }
++  }
++  return offset;
++}
++
+ void
+ mpegts_packetizer_set_reference_offset (MpegTSPacketizer2 * packetizer,
+     guint64 refoffset)
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.h b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.h
+index d607d171fb..6cb3837fce 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.h
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.h
+@@ -384,6 +384,9 @@ mpegts_packetizer_get_current_time (MpegTSPacketizer2 * packetizer,
+ G_GNUC_INTERNAL void
+ mpegts_packetizer_set_current_pcr_offset (MpegTSPacketizer2 * packetizer,
+ 			  GstClockTime offset, guint16 pcr_pid);
++G_GNUC_INTERNAL guint64
++mpegts_packetizer_limit_guess (MpegTSPacketizer2 * packetizer,
++			       guint64 offset, gint64 size, guint16 pcr_pid);
+ G_GNUC_INTERNAL void
+ mpegts_packetizer_set_reference_offset (MpegTSPacketizer2 * packetizer,
+ 					guint64 refoffset);
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+index e1bdadffe2..68111b7674 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+@@ -1318,6 +1318,7 @@ gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event)
+   if (update) {
+     GstClockTime target = seeksegment.start;
+     guint64 seek_floor;
++    gint64 size;
+     if (target >= SEEK_TIMESTAMP_OFFSET)
+       target -= SEEK_TIMESTAMP_OFFSET;
+     else
+@@ -1334,6 +1335,13 @@ gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event)
+       goto done;
+     }
+ 
++    /* A file read from its start: the bitrate so far can be far from the rest's,
++     * and an estimate past the end would only end the stream */
++    if (base->mode == BASE_MODE_PUSHING &&
++        gst_pad_peer_query_duration (base->sinkpad, GST_FORMAT_BYTES, &size))
++      start_offset = mpegts_packetizer_limit_guess (base->packetizer,
++          start_offset, size, demux->program->pcr_pid);
++
+     if (gst_ts_demux_get_timeshift_floor (demux, seeksegment.start, &seek_floor))
+       start_offset = MAX (start_offset, seek_floor);
+     base->seek_offset = start_offset;
+diff --git a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+index c2b322f149..a1d0d1178e 100644
+--- a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
++++ b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+@@ -814,7 +814,8 @@ tsdemux_cbr_query (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
+   gst_query_parse_duration (query, &format, NULL);
+   if (format != GST_FORMAT_BYTES)
+     return GST_PAD_PROBE_OK;
+-  gst_query_set_duration (query, format, (gint64) CBR_SECONDS * CBR_RATE);
++  gst_query_set_duration (query, format,
++      user_data ? *(gint64 *) user_data : (gint64) CBR_SECONDS * CBR_RATE);
+   return GST_PAD_PROBE_HANDLED;
+ }
+ 
+@@ -897,6 +898,56 @@ GST_START_TEST (test_tsdemux_seeks_do_not_spoil_the_estimates)
+ 
+ GST_END_TEST;
+ 
++/* The first moments say little about the rest: a guess past the end of the file
++ * must still land in it, and leave something to read. */
++GST_START_TEST (test_tsdemux_seek_does_not_guess_past_the_end)
++{
++  GstHarness *h = gst_harness_new_with_padnames ("tsdemux", "sink", NULL);
++  /* The size it is told is a quarter of what the bitrate so far makes of 300s */
++  gint64 size = (gint64) CBR_SECONDS * CBR_RATE / 4;
++  GstBuffer *buffer;
++  GstSegment segment;
++  gint64 offset = 0, first;
++
++  gst_harness_set_src_caps_str (h, "video/mpegts,systemstream=true");
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  gst_harness_push_event (h, gst_event_new_segment (&segment));
++  g_signal_connect (h->element, "pad-added",
++      G_CALLBACK (tsdemux_simple_pad_added), h);
++  gst_pad_add_probe (h->srcpad, GST_PAD_PROBE_TYPE_QUERY_UPSTREAM,
++      tsdemux_cbr_query, &size, NULL);
++  g_object_set_data (G_OBJECT (h->srcpad), "cbr-offset", &offset);
++  gst_pad_set_event_function (h->srcpad, tsdemux_cbr_seek_event);
++  fail_unless_equals_int (gst_harness_push (h, tsdemux_cbr_cells (0, 50)),
++      GST_FLOW_OK);
++
++  fail_unless (gst_pad_push_event (h->sinkpad,
++          gst_event_new_seek (1.0, GST_FORMAT_TIME,
++              GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
++              GST_SEEK_TYPE_SET, 200 * GST_SECOND, GST_SEEK_TYPE_NONE, -1)));
++  fail_unless (offset > size / 2 && offset < size - size / 10,
++      "read from byte %" G_GINT64_FORMAT " of %" G_GINT64_FORMAT, offset, size);
++
++  /* From there it can go further, and what has been seen isn't limited */
++  first = offset;
++  buffer = tsdemux_cbr_cells (offset / CBR_CELL, 50);
++  GST_BUFFER_FLAG_SET (buffer, GST_BUFFER_FLAG_DISCONT);
++  fail_unless_equals_int (gst_harness_push (h, buffer), GST_FLOW_OK);
++  fail_unless (gst_pad_push_event (h->sinkpad,
++          gst_event_new_seek (1.0, GST_FORMAT_TIME,
++              GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
++              GST_SEEK_TYPE_SET, 201 * GST_SECOND, GST_SEEK_TYPE_NONE, -1)));
++  fail_unless (offset > first && offset < size);
++  fail_unless (gst_pad_push_event (h->sinkpad,
++          gst_event_new_seek (1.0, GST_FORMAT_TIME,
++              GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
++              GST_SEEK_TYPE_SET, 40 * GST_SECOND, GST_SEEK_TYPE_NONE, -1)));
++  fail_unless (ABS (offset - (40 * CBR_RATE - 5 * CBR_RATE / 2)) < CBR_RATE);
++  gst_harness_teardown (h);
++}
++
++GST_END_TEST;
++
+ GST_START_TEST (test_tsdemux_accurate_seek_target_expires)
+ {
+   GstHarness *h = tsdemux_live_harness_flags (LIVE_QUERY_BYTE_SEEKING);
+@@ -1815,6 +1866,7 @@ mpegtsdemux_suite (void)
+   tcase_add_test (tc, test_tsdemux_retained_keyunit_without_repeated_headers);
+   tcase_add_test (tc, test_tsdemux_seek_keeps_its_segment_when_old_data_races_it);
+   tcase_add_test (tc, test_tsdemux_seeks_do_not_spoil_the_estimates);
++  tcase_add_test (tc, test_tsdemux_seek_does_not_guess_past_the_end);
+   tcase_add_test (tc, test_tsdemux_accurate_seek_target_expires);
+   tcase_add_test (tc, test_tsdemux_accurate_seek_waits_for_refill);
+   tcase_add_test (tc, test_tsdemux_ignore_pcr_rollover);
+-- 
+2.98.0
+

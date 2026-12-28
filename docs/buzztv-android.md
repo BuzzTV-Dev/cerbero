@@ -981,3 +981,38 @@ On a Pixel 4a, with this demuxer linked into the 1.28.9.11 SDK (arm64 only): ten
 PiP skips in a row and eight time bar seeks in catch-up land where they should,
 and four seeks in the live buffer show pictures as old as the player says.
 Without the two patches the same skips lost the position or ended the programme.
+
+## 23. The first MPEG-TS seek after opening (trial 1.28.9.14)
+
+An MPEG-TS file has no index, so `tsdemux` turns a time it has not reached into a
+byte with the bitrate so far. Right after opening that is the bitrate of the first
+moments, and the first seek can land far from its target. In the 300-second
+fixture, whose opening is quieter than the rest, seeks to 295, 240, 150 and 35 s
+landed at 252, 204, 127 and 28 s.
+
+BuzzTV's player core corrects that: a seek that lands more than 5 seconds off is
+sent again, now with the PCRs read where the first one landed. The core can't help
+when the opening is busier than the rest. The first guess is then past the end of
+the file, and playback ends there.
+
+Patch 0018 keeps a guess out of the last eighth of what has not been seen yet.
+Seeks inside what has been seen are not touched, nor are sources that report no
+size, such as a live stream, or pull mode.
+
+Host checks:
+
+- The `mpegtsdemux` suite passes, 35 of 35. The new test fails without the change:
+  the seek asks for byte 3713376 of a 1410000-byte stream.
+- First seeks in the fixture, sent again as the core does, land at 293.2, 238.2,
+  148.1 and 33.1 s on the second try.
+- The core's own test, in a file with a quiet opening and in one with a busy
+  opening, passes. With 0017 alone the busy one ends playback.
+- The 18 patches apply to upstream 75048ece and give tree
+  `0775b96caa077a56c57023e39821ca7d7a674fd1`.
+
+On a Pixel 4a, with this demuxer linked into the 1.28.9.11 SDK (arm64 only), first
+seeks in catch-up to 85.3, 152.8 and 293.0 s first landed at 77.2, 139.6 and
+265.5 s, and the core's second try followed within the same second. The pictures
+then show the time the player says.
+
+Production app pins and defaults are unchanged.
