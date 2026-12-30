@@ -1,0 +1,46 @@
+From 13be85f6a885c637c7cb5f395bd9dc2a1742899f Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Wed, 30 Dec 2026 19:08:01 +0200
+Subject: [PATCH] adaptivedemux2: don't start a stream that is waiting
+
+A stream that waits has no call scheduled and no download active, so
+starting it again scheduled a call, and what it was waiting for then
+aborted on the assertion that there is none. hlsdemux2 does so at every new
+discontinuity: gst_hls_demux_start_rendition_streams() starts the selected
+renditions, also one still waiting for its playlist. When that playlist
+arrived before the scheduled call ran, the application aborted in
+gst_adaptive_demux2_stream_mark_prepared().
+---
+ .../ext/adaptivedemux2/gstadaptivedemux-stream.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux-stream.c b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux-stream.c
+index b2e7786..915339b 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux-stream.c
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux-stream.c
+@@ -2178,6 +2178,22 @@ gst_adaptive_demux2_stream_start (GstAdaptiveDemux2Stream * stream)
+     return;
+   }
+ 
++  switch (stream->state) {
++    case GST_ADAPTIVE_DEMUX2_STREAM_STATE_WAITING_PREPARE:
++    case GST_ADAPTIVE_DEMUX2_STREAM_STATE_WAITING_LIVE:
++    case GST_ADAPTIVE_DEMUX2_STREAM_STATE_WAITING_OUTPUT_SPACE:
++    case GST_ADAPTIVE_DEMUX2_STREAM_STATE_WAITING_MANIFEST_UPDATE:
++    case GST_ADAPTIVE_DEMUX2_STREAM_STATE_WAITING_BEFORE_DOWNLOAD:
++      /* Running too: what it waits for schedules its next call, and expects
++       * none to be scheduled. hlsdemux gets here at a discontinuity, which
++       * starts the rendition streams again. */
++      GST_LOG_OBJECT (stream, "Stream already running, waiting in state %d",
++          stream->state);
++      return;
++    default:
++      break;
++  }
++
+   GstAdaptiveDemux2StreamClass *klass =
+       GST_ADAPTIVE_DEMUX2_STREAM_GET_CLASS (stream);
+ 
+-- 
+2.98.0
+

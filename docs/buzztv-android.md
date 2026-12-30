@@ -1091,4 +1091,26 @@ none in about 1060 with it. Both ways of hanging were seen without it.
 The 24 patches apply to upstream a9657aa and give tree
 `a955fdaa5b731a4fc3fe8a15bb3f2a674444ae71`.
 
+The Android SDK 1.28.9.17 with it is built, not published (run 52788162384). On the
+phone it had no hang in 305 channel changes, but crashed once, in hlsdemux2.
+
+## 27. A rendition started twice at a discontinuity (trial 1.28.9.18)
+
+- **0025.** `hlsdemux2` starts the selected renditions again whenever the video
+  playlist reaches a new discontinuity. One still waiting for its own playlist was
+  started a second time, and when the playlist arrived before that second start ran,
+  an assertion in `gst_adaptive_demux2_stream_mark_prepared` aborted the app. A
+  stream that waits now counts as running. Upstream's 1.28 and main have this fault.
+  iOS uses the same code.
+
+Any live channel with separate audio and a discontinuity (at an advert, or when the
+encoder restarts) can meet it as it starts. The phone's test channel has one every 300
+seconds. Host check, with one at every segment, the audio playlists answered after a
+random delay, and 20 ms added after a rendition's start: the app aborted within 40
+seconds in both runs without the patch. With it, 278 starts played, and one channel
+played on for 22 seconds past several discontinuities.
+
+The 25 patches apply to upstream a9657aa and give tree
+`7c83fd1b224f525afcb9d69a1543dd3f20f2c85e`.
+
 Production app pins and defaults are unchanged.
