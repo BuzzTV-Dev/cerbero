@@ -1,4 +1,5 @@
-FreeType. The library is used under this licence, not the GPL.
+This software is based in part on the work of the FreeType Team (https://www.freetype.org).
+FreeType is used under this licence, not the GPL.
 
                     The FreeType Project LICENSE
                     ----------------------------
