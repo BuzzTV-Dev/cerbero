@@ -81,6 +81,8 @@ def archive_linker_options(archives):
     return options
 
 
+NOTICES = Path(__file__).resolve().parent / 'ios-notices'
+
 # Cerbero's license folder for each archive that isn't GStreamer's own.
 LICENSE_FOLDERS = {
     'libMoltenVK.a': 'moltenvk', 'libbz2.a': 'bzip2', 'libcairo-gobject.a': 'cairo', 'libcairo.a': 'cairo',
@@ -108,6 +110,14 @@ def license_folders(archives):
         elif not archive.name.startswith('libgst'):
             raise ValueError(f'No license folder known for {archive.name}: add it to LICENSE_FOLDERS')
     return sorted(folders)
+
+
+def copy_licenses(archives, prefix, framework):
+    destination = framework / 'licenses'
+    for folder in license_folders(archives):
+        shutil.copytree(prefix / 'share/licenses' / folder, destination / folder)
+    # Notices of code inside the linked libraries that Cerbero's folders leave out
+    shutil.copytree(NOTICES, destination / 'notices')
 
 
 def runtime_linker_options(options, sdk):
@@ -223,8 +233,7 @@ def build(args):
     # At the top level: iOS takes a framework with a Resources folder for a macOS one, looks for its
     # Info.plist in there, and refuses to install the app.
     shutil.copyfile(prefix / 'etc/ssl/certs/ca-certificates.crt', framework / 'cacert.pem')
-    for folder in license_folders(archives):
-        shutil.copytree(prefix / 'share/licenses' / folder, framework / 'licenses' / folder)
+    copy_licenses(archives, prefix, framework)
     with (framework / 'Info.plist').open('wb') as stream:
         plistlib.dump({'CFBundleIdentifier': 'tv.buzztv.GStreamer', 'CFBundleName': NAME,
                       'CFBundleExecutable': NAME, 'CFBundlePackageType': 'FMWK',

@@ -1,0 +1,3 @@
+GStreamer's Rust closed caption plugin (gst-plugin-closedcaption, libgstrsclosedcaption) is under the Mozilla
+Public License 2.0, not the licences in the gst-plugins-rs folder. Its text is in the ca-certificates folder,
+and its source is at https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.

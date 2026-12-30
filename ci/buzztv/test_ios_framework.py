@@ -34,12 +34,21 @@ class FrameworkBoundaryTests(unittest.TestCase):
                 framework.link_inputs(['-lssl'], prefix)
 
     def test_ships_the_licenses_of_what_is_linked_only(self):
-        archives = [Path('/sdk/lib') / name for name in ('libgstlibav.a', 'libavcodec.a', 'libssl.a', 'libcrypto.a')]
-        folders = framework.license_folders(archives)
-        self.assertIn('ffmpeg', folders)
-        self.assertIn('gst-libav-1.0', folders)
-        self.assertEqual(folders.count('openssl'), 1)
-        self.assertNotIn('x264', folders)
+        with tempfile.TemporaryDirectory() as directory:
+            prefix, output = Path(directory) / 'sdk', Path(directory) / 'out'
+            for name in framework.GSTREAMER_LICENSE_FOLDERS | {'ca-certificates', 'ffmpeg', 'openssl', 'x264'}:
+                (prefix / 'share/licenses' / name).mkdir(parents=True)
+            archives = [prefix / 'lib' / name for name in ('libgstlibav.a', 'libavcodec.a', 'libssl.a', 'libcrypto.a')]
+            framework.copy_licenses(archives, prefix, output)
+            shipped = {path.name for path in (output / 'licenses').iterdir()}
+            self.assertEqual(shipped, framework.GSTREAMER_LICENSE_FOLDERS
+                             | {'ca-certificates', 'ffmpeg', 'openssl', 'notices'})
+            self.assertIn('Independent JPEG Group', (output / 'licenses/notices/ijg.txt').read_text())
+
+    def test_every_license_folder_belongs_to_a_recipe(self):
+        recipes = Path(__file__).resolve().parents[2] / 'recipes'
+        for name in {*framework.LICENSE_FOLDERS.values(), *framework.GSTREAMER_LICENSE_FOLDERS, 'ffmpeg'}:
+            self.assertTrue((recipes / f'{name}.recipe').is_file(), name)
 
     def test_refuses_a_library_whose_license_is_not_known(self):
         with self.assertRaisesRegex(ValueError, 'libx264.a'):
