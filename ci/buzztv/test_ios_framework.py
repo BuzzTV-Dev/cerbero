@@ -8,6 +8,9 @@ from unittest import mock
 spec = importlib.util.spec_from_file_location('ios_framework', Path(__file__).with_name('build-ios-framework.py'))
 framework = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(framework)
+spec = importlib.util.spec_from_file_location('ios_bundle', Path(__file__).with_name('verify-ios-bundle.py'))
+bundle = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bundle)
 
 
 class FrameworkBoundaryTests(unittest.TestCase):
@@ -139,6 +142,33 @@ visibility.o:
         symbols = ['_gst_init', '__gst_debug_category_new', '__gst_caps_type', '__gst_plugin_private']
         self.assertEqual(framework.api_exports(symbols, declared),
                          ['__gst_caps_type', '__gst_debug_category_new', '_gst_init'])
+
+    def test_a_function_only_the_simulator_offers_is_rejected(self):
+        # Xcode 26.6's simulator SDK links pipe2, which iOS has from 27.0.
+        device = bundle.required_imports("""
+                 (undefined) external _pipe (from libSystem)
+                 (undefined) external ___chkstk_darwin (from libSystem)
+                 (undefined) weak external _MTLCommonCounterTimestamp (from Metal)
+""")
+        self.assertEqual(device, {'_pipe', '___chkstk_darwin'})
+        bundle.check_same_imports({'device': device, 'simulator': {'_pipe'}})
+        with self.assertRaisesRegex(ValueError, '_pipe2'):
+            bundle.check_same_imports({'device': device, 'simulator': {'_pipe', '_pipe2'}})
+
+    def test_a_function_newer_than_the_minimum_is_rejected(self):
+        def clang(*newer):
+            errors = ''.join(f"probe.m:9:3: error: '{name}' is only available on iOS {ios} or newer\n"
+                             for name, ios in newer)
+            return mock.patch.object(bundle.subprocess, 'run', return_value=mock.Mock(stderr=errors))
+        with clang(('strchrnul', '18.4')):
+            bundle.check_availability({'_pipe'}, '15.0')
+            with self.assertRaisesRegex(ValueError, 'strchrnul'):
+                bundle.check_availability({'_strchrnul'}, '15.0')
+        with clang(('strchrnul', '18.4'), ('dup3', '27.0')), self.assertRaisesRegex(ValueError, 'dup3'):
+            bundle.check_availability({'_dup3'}, '15.0')
+        # Reporting nothing at all means the check itself broke.
+        with clang(), self.assertRaisesRegex(ValueError, 'does not work'):
+            bundle.check_availability({'_pipe'}, '15.0')
 
 
 if __name__ == '__main__':

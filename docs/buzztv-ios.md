@@ -42,3 +42,16 @@ enables the launcher only when Python shutil.which finds it, and the host guard
 reports availability. This preserves caching on configured hosts while allowing
 a direct compiler invocation on the observed runner. No new host dependency is
 installed. The superseded run is not SDK/runtime acceptance.
+
+
+## The simulator slice only loaded on iOS 27 (1.28.9.15, run 52374419242)
+
+Both slices built and the bundle was assembled. The probe first got no arm64 runner; run again, it failed on the
+runner's iOS 26.2 simulator: `Symbol not found: _pipe2`. iOS has `pipe2` from 27.0, but the simulator SDK of Xcode
+26.6 already lets a program link to it, so GLib and gst-plugins-bad called it. The device SDK doesn't, and the device
+slice never used it. On a Mac whose only simulator is iOS 27.2 the same probe passes.
+
+`config/ios.config` now answers Meson's check for `pipe2` with no. `verify-ios-bundle.py` also refuses a bundle whose
+slices need different system functions, or one the SDK declares newer than the framework's minimum iOS. Run over this
+bundle, it names `pipe2` in the simulator slice and passes the device slice for iOS 15. About 75 imports are declared
+in no header (Objective-C, C++ and unwinder runtime entry points, mostly); the receipt lists them as unchecked.
