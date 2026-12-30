@@ -81,6 +81,35 @@ def archive_linker_options(archives):
     return options
 
 
+# Cerbero's license folder for each archive that isn't GStreamer's own.
+LICENSE_FOLDERS = {
+    'libMoltenVK.a': 'moltenvk', 'libbz2.a': 'bzip2', 'libcairo-gobject.a': 'cairo', 'libcairo.a': 'cairo',
+    'libcrypto.a': 'openssl', 'libssl.a': 'openssl', 'libexpat.a': 'expat', 'libffi.a': 'libffi',
+    'libfontconfig.a': 'fontconfig', 'libfreetype.a': 'freetype', 'libfribidi.a': 'fribidi',
+    'libgio-2.0.a': 'glib', 'libglib-2.0.a': 'glib', 'libgmodule-2.0.a': 'glib', 'libgobject-2.0.a': 'glib',
+    'libgioopenssl.a': 'glib-networking', 'libharfbuzz.a': 'harfbuzz', 'libiconv.a': 'libiconv',
+    'libintl.a': 'proxy-libintl', 'libnghttp2.a': 'nghttp2', 'libogg.a': 'libogg', 'liborc-0.4.a': 'orc',
+    'libpango-1.0.a': 'pango', 'libpangocairo-1.0.a': 'pango', 'libpangoft2-1.0.a': 'pango',
+    'libpcre2-8.a': 'pcre2', 'libpixman-1.a': 'pixman', 'libpng16.a': 'libpng', 'libpsl.a': 'libpsl',
+    'libsoup-3.0.a': 'libsoup', 'libxml2.a': 'libxml2', 'libz.a': 'zlib',
+}
+GSTREAMER_LICENSE_FOLDERS = {'gstreamer-1.0', 'gst-plugins-base-1.0', 'gst-plugins-good-1.0',
+                             'gst-plugins-bad-1.0', 'gst-libav-1.0', 'gst-plugins-rs'}
+
+
+def license_folders(archives):
+    """The license folders of what is linked. Cerbero also builds GPL libraries, which are not."""
+    folders = GSTREAMER_LICENSE_FOLDERS | {'ca-certificates'}
+    for archive in archives:
+        if FFMPEG_ARCHIVE.fullmatch(archive.name):
+            folders.add('ffmpeg')
+        elif archive.name in LICENSE_FOLDERS:
+            folders.add(LICENSE_FOLDERS[archive.name])
+        elif not archive.name.startswith('libgst'):
+            raise ValueError(f'No license folder known for {archive.name}: add it to LICENSE_FOLDERS')
+    return sorted(folders)
+
+
 def runtime_linker_options(options, sdk):
     # pkg-config does not report the C++ runtime for MoltenVK. The static
     # GNU iconv archive and Apple's iconv library provide different symbols.
@@ -194,7 +223,8 @@ def build(args):
     # At the top level: iOS takes a framework with a Resources folder for a macOS one, looks for its
     # Info.plist in there, and refuses to install the app.
     shutil.copyfile(prefix / 'etc/ssl/certs/ca-certificates.crt', framework / 'cacert.pem')
-    shutil.copytree(prefix / 'share/licenses', framework / 'licenses')
+    for folder in license_folders(archives):
+        shutil.copytree(prefix / 'share/licenses' / folder, framework / 'licenses' / folder)
     with (framework / 'Info.plist').open('wb') as stream:
         plistlib.dump({'CFBundleIdentifier': 'tv.buzztv.GStreamer', 'CFBundleName': NAME,
                       'CFBundleExecutable': NAME, 'CFBundlePackageType': 'FMWK',

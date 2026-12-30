@@ -33,6 +33,18 @@ class FrameworkBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Missing SDK archive'):
                 framework.link_inputs(['-lssl'], prefix)
 
+    def test_ships_the_licenses_of_what_is_linked_only(self):
+        archives = [Path('/sdk/lib') / name for name in ('libgstlibav.a', 'libavcodec.a', 'libssl.a', 'libcrypto.a')]
+        folders = framework.license_folders(archives)
+        self.assertIn('ffmpeg', folders)
+        self.assertIn('gst-libav-1.0', folders)
+        self.assertEqual(folders.count('openssl'), 1)
+        self.assertNotIn('x264', folders)
+
+    def test_refuses_a_library_whose_license_is_not_known(self):
+        with self.assertRaisesRegex(ValueError, 'libx264.a'):
+            framework.license_folders([Path('/sdk/lib/libx264.a')])
+
     def test_ffmpeg_archives_are_linked_on_demand(self):
         # Each FFmpeg library has its own copy of shared tables; force-loading
         # them all fails with duplicate symbols.
