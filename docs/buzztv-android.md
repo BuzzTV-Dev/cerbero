@@ -1051,3 +1051,22 @@ The 21 patches apply to upstream 75048ece and give tree
 `5824e6b717f524228d18fc5a4225584eca67abd6`.
 
 Production app pins and defaults are unchanged.
+
+## 25. Changing HLS channels quickly on a phone (trial 1.28.9.16)
+
+On a Pixel 4a (Android 13, 1.28.9.15), 40 seconds of quick changes between live HLS
+channels hung one player and then crashed the app. The crash report holds both.
+Upstream's 1.28 branch has the two faults, and main still has the first.
+
+- **0022.** Crash in `g_thread_unref (NULL)`, called from
+  `gst_gl_display_add_context`. It looks a thread up among the display's contexts,
+  and unreferenced the thread of each one that didn't match. A context has no thread
+  until it is activated, nor once it has shut down, so one player starting while
+  another stopped could crash. This code is shared with iOS.
+- **0023.** When the first frame couldn't be released to the surface, as when the
+  codec is stopped at that moment, the decoder's loop freed the frame's buffer while
+  holding `gl_lock`. Freeing it waits for the GL thread, which was waiting for that
+  lock. The decoder could then never be stopped, and the app abandoned the player
+  after 5.5 seconds.
+
+Production app pins and defaults are unchanged.

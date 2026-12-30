@@ -1,0 +1,34 @@
+From b7dd780cf538cb241623369aac6be9b270c09208 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Wed, 30 Dec 2026 17:11:39 +0200
+Subject: [PATCH 23/23] amcvideodec: release the GL lock before dropping the
+ first buffer
+
+When the first frame can't be released to the surface, as when the codec is
+stopped at that moment, the loop freed its buffer holding gl_lock. Freeing
+it waits for the GL thread, which takes the same lock, so both hung, and the
+decoder could never be stopped.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
+index c89096a..e744b66 100644
+--- a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
++++ b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
+@@ -1495,8 +1495,9 @@ retry:
+     if (first_buffer) {
+       _gl_sync_release_buffer (sync, TRUE);
+       if (self->gl_error) {
+-        gst_buffer_unref (outbuf);
++        /* Freeing the buffer waits for the GL thread, which takes the lock */
+         g_mutex_unlock (&self->gl_lock);
++        gst_buffer_unref (outbuf);
+         goto gl_output_error;
+       }
+     }
+-- 
+2.98.0
+

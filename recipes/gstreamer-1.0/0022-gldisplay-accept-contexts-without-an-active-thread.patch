@@ -1,0 +1,33 @@
+From 16a7d91e50bd626d29a71e033fbb0fd9876b9cdb Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Wed, 30 Dec 2026 17:11:39 +0200
+Subject: [PATCH 22/23] gldisplay: accept contexts without an active thread
+
+Looking a thread up among the display's contexts unreferenced the thread of
+every other context, NULL for one not activated yet or already shut down.
+With several pipelines on one display, starting one while another stops
+crashed in g_thread_unref().
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ subprojects/gst-plugins-base/gst-libs/gst/gl/gstgldisplay.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/subprojects/gst-plugins-base/gst-libs/gst/gl/gstgldisplay.c b/subprojects/gst-plugins-base/gst-libs/gst/gl/gstgldisplay.c
+index 6d621fa..e284279 100644
+--- a/subprojects/gst-plugins-base/gst-libs/gst/gl/gstgldisplay.c
++++ b/subprojects/gst-plugins-base/gst-libs/gst/gl/gstgldisplay.c
+@@ -825,7 +825,9 @@ _get_gl_context_for_thread_unlocked (GstGLDisplay * display, GThread * thread)
+ 
+     context_thread = gst_gl_context_get_thread (context);
+     if (thread != context_thread) {
+-      g_thread_unref (context_thread);
++      /* A context has no thread until it is activated, nor once it is gone */
++      if (context_thread)
++        g_thread_unref (context_thread);
+       gst_object_unref (context);
+       prev = l;
+       l = l->next;
+-- 
+2.98.0
+
