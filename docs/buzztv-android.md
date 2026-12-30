@@ -1119,7 +1119,7 @@ The 25 patches apply to upstream a9657aa and give tree
 The Android SDK is published as `android-1.28.9.18` (run 52800679064). On the phone it
 stopped all 1,038 opens of 12 rounds of quick channel changes, with no hang and no crash.
 
-## 28. Sound or picture lost at the start, and restarted packet counters (trial 1.28.9.19)
+## 28. Lost sound or picture, restarted packet counters and quality changes (trial 1.28.9.19)
 
 - **0026.** Once all tracks of a stream had reached `decodebin3`, the output of each one
   without an output yet was set up as soon as its pad was idle, which can be before its caps arrived.
@@ -1139,6 +1139,12 @@ stopped all 1,038 opens of 12 rounds of quick channel changes, with no hang and 
   stream whose program tables are packed back to back (every PMT packet with a pointer):
   it read the end of the table before as a new one. Now the first table is looked for as
   it is with the counters used.
+- **0030.** The hardware decoder closes and opens its codec when an adaptive stream changes
+  size. Downstream still held the last frames of the old codec, and releasing them failed:
+  the error ended the stream at the first new frame. Such frames leave the codec alone now.
+  Upstream's main has this fault.
+- **0031.** Those last frames came out black, since closing the codec deleted their texture.
+  It stays until the last of them is gone. Upstream's main has this fault too.
 
 Host checks. 0026: a player opening an HLS stream with subtitles lost its sound in 1 of
 72 starts, and with 50 ms added before a track's caps in 8 of 8; with the patch and the
@@ -1146,7 +1152,15 @@ same delay in none of 8. 0027 and 0028: five segments made by `ffmpeg` one by on
 from the second segment on, and play clean with the patches. 0029: a file rewritten so that
 every PMT packet has a pointer gave nothing without the patch, and plays with it.
 
-The 29 patches apply to upstream a9657aa and give tree
-`78da93b4198da1fcfef5dc6f2fb6768eb69cecf6`.
+- **0032.** All of those last frames were lost with the codec, up to a second of them, and the
+  picture was black meanwhile. The decoder waits until downstream has shown them before it
+  closes the codec, for three seconds at most without progress.
+
+Phone checks (Pixel 4a, an HLS film whose server is silent for 20 seconds, so its quality
+changes): without 0030 the change ended the stream in 2 of 4 runs, with its first form in
+none. Its final form, 0031 and 0032 are not checked on a phone yet.
+
+The 32 patches apply to upstream a9657aa and give tree
+`d4ada0e23849cad8420e03eab983c3d059a184f8`.
 
 Production app pins and defaults are unchanged.

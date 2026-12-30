@@ -1,0 +1,75 @@
+From 8c9a534a823a6574de0e4283ee7b9b9e6d767071 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Wed, 30 Dec 2026 22:22:28 +0200
+Subject: [PATCH 31/32] amcvideodec: keep the texture for the frames downstream
+ still has
+
+Closing the codec detached its surface texture from the GL context, and
+detachFromGLContext() deletes the texture. When an adaptive stream switches
+to another size, downstream still draws a few of the old frames: they came
+out black, and freeing the last of them deleted the texture's name again,
+which GL may have given to another texture by then.
+
+Every frame holds the surface texture and the texture, so leave both to
+the last one.
+---
+ .../sys/androidmedia/gstamcvideodec.c         | 25 ++-----------------
+ .../sys/androidmedia/gstamcvideodec.h         |  1 -
+ 2 files changed, 2 insertions(+), 24 deletions(-)
+
+diff --git a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
+index 43f7ea4..e156a44 100644
+--- a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
++++ b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
+@@ -179,27 +179,7 @@ _attach_mem_to_context (GstGLContext * context, GstAmcVideoDec * self)
+           self->oes_mem->tex_id, &self->gl_error)) {
+     GST_ERROR_OBJECT (self, "Failed to attach texture to the GL context");
+     GST_ELEMENT_ERROR_FROM_ERROR (self, self->gl_error);
+-  } else {
+-    self->gl_mem_attached = TRUE;
+-  }
+-}
+-
+-static void
+-_dettach_mem_from_context (GstGLContext * context, GstAmcVideoDec * self)
+-{
+-  if (self->surface) {
+-    guint tex_id = self->oes_mem ? self->oes_mem->tex_id : 0;
+-
+-    GST_TRACE_OBJECT (self, "detaching texture %p id %u from current context",
+-        self->surface, tex_id);
+-
+-    if (!gst_amc_surface_texture_detach_from_gl_context (self->surface,
+-            &self->gl_error)) {
+-      GST_ERROR_OBJECT (self, "Failed to attach texture to the GL context");
+-      GST_ELEMENT_ERROR_FROM_ERROR (self, self->gl_error);
+-    }
+   }
+-  self->gl_mem_attached = FALSE;
+ }
+ 
+ static BufferIdentification *
+@@ -506,9 +486,8 @@ gst_amc_video_dec_close (GstVideoDecoder * decoder)
+ 
+     gst_amc_video_dec_drop_gl_queue (self);
+ 
+-    if (self->gl_mem_attached)
+-      gst_gl_context_thread_add (self->gl_context,
+-          (GstGLContextThreadFunc) _dettach_mem_from_context, self);
++    /* The surface texture stays attached: detaching it deletes the texture,
++     * which downstream may still have to draw. It goes with the last frame. */
+   }
+   self->gl_pushed_frame_count = 0;
+   self->gl_ready_frame_count = 0;
+diff --git a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h
+index 33bb6a0..196e519 100644
+--- a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h
++++ b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h
+@@ -100,7 +100,6 @@ struct _GstAmcVideoDec
+   gboolean downstream_supports_gl;
+   GstFlowReturn downstream_flow_ret;
+ 
+-  gboolean gl_mem_attached;
+   GstGLMemory *oes_mem;
+   GError *gl_error;
+   GMutex gl_lock;

@@ -1,0 +1,174 @@
+From 111be3cb98222a54d5c1467e834c213c977e10c8 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Wed, 30 Dec 2026 22:03:01 +0200
+Subject: [PATCH 30/32] amcvideodec: forget the frames of a codec that was
+ flushed or closed
+
+On a change of size, such as an adaptive stream switching to another
+variant, the codec is closed and opened again while downstream still holds
+its last frames. Rendering those released their buffers to a codec that
+was flushed, which failed, and the error ended the stream at the new
+codec's first frame. Frames are numbered from 1 again too, so an old one
+could release and drop those of the new codec.
+
+Empty the queue when the codec takes its buffers back, and let frames
+from before then leave it alone. The GL thread may be waiting for one of
+them, so it keeps a reference.
+---
+ .../sys/androidmedia/gstamcvideodec.c         | 45 +++++++++++++++++--
+ .../sys/androidmedia/gstamcvideodec.h         |  1 +
+ 2 files changed, 42 insertions(+), 4 deletions(-)
+
+diff --git a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
+index cee2b6e..43f7ea4 100644
+--- a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
++++ b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
+@@ -117,6 +117,7 @@ struct gl_sync
+   GstGLMemory *oes_mem;         /* where amc is rendering into. The same for every gl_sync */
+   GstAmcSurfaceTexture *surface;        /* java wrapper for where amc is rendering into */
+   guint gl_frame_no;            /* effectively the frame id */
++  guint generation;             /* the sink's gl_generation when it was pushed */
+   gint64 released_ts;           /* microseconds from g_get_monotonic_time() */
+   struct gl_sync_result *result;
+ };
+@@ -446,6 +447,26 @@ gst_amc_video_dec_init (GstAmcVideoDec * self)
+   self->gl_queue = g_queue_new ();
+ }
+ 
++/* The codec takes its output buffers back when it is flushed or closed, while
++ * downstream may still hold frames that need them. Forget those frames: released
++ * later, they would fail, or release a buffer of the codec opened next. */
++static void
++gst_amc_video_dec_drop_gl_queue (GstAmcVideoDec * self)
++{
++  struct gl_sync *sync;
++
++  g_mutex_lock (&self->gl_lock);
++  self->gl_generation++;
++  while ((sync = g_queue_pop_head (self->gl_queue)))
++    _gl_sync_unref (sync);
++  /* Nothing will signal the dropped frames, so the next one takes the number of
++   * the first of them. Frames released already may still be signalled. */
++  self->gl_pushed_frame_count = self->gl_released_frame_count;
++  g_clear_error (&self->gl_error);
++  g_cond_broadcast (&self->gl_cond);
++  g_mutex_unlock (&self->gl_lock);
++}
++
+ static gboolean
+ gst_amc_video_dec_open (GstVideoDecoder * decoder)
+ {
+@@ -479,14 +500,11 @@ gst_amc_video_dec_close (GstVideoDecoder * decoder)
+ 
+   if (self->downstream_supports_gl
+       && self->codec_config == AMC_CODEC_CONFIG_WITH_SURFACE) {
+-    g_mutex_lock (&self->gl_lock);
+     GST_INFO_OBJECT (self, "shutting down gl queue pushed %u ready %u "
+         "released %u", self->gl_pushed_frame_count, self->gl_ready_frame_count,
+         self->gl_released_frame_count);
+ 
+-    g_queue_free_full (self->gl_queue, (GDestroyNotify) _gl_sync_unref);
+-    self->gl_queue = g_queue_new ();
+-    g_mutex_unlock (&self->gl_lock);
++    gst_amc_video_dec_drop_gl_queue (self);
+ 
+     if (self->gl_mem_attached)
+       gst_gl_context_thread_add (self->gl_context,
+@@ -614,6 +632,7 @@ gst_amc_video_dec_change_state (GstElement * element, GstStateChange transition)
+     case GST_STATE_CHANGE_PAUSED_TO_READY:
+       self->flushing = TRUE;
+       if (self->started) {
++        gst_amc_video_dec_drop_gl_queue (self);
+         gst_amc_codec_flush (self->codec, &err);
+         if (err)
+           GST_ELEMENT_WARNING_FROM_ERROR (self, err);
+@@ -1191,6 +1210,10 @@ _amc_gl_iterate_queue_unlocked (GstGLSyncMeta * sync_meta, gboolean wait)
+   gboolean ret = TRUE;
+   gint64 end_time;
+ 
++  /* Its buffer is gone, and frames are numbered from 1 again in a new codec */
++  if (sync->generation != sync->sink->gl_generation)
++    return TRUE;
++
+   while ((tmp = g_queue_peek_head (sync->sink->gl_queue))) {
+     /* skip frames that are ahead of the current wait frame */
+     if ((gint) (sync->gl_frame_no - tmp->gl_frame_no) < 0) {
+@@ -1199,6 +1222,8 @@ _amc_gl_iterate_queue_unlocked (GstGLSyncMeta * sync_meta, gboolean wait)
+       break;
+     }
+ 
++    /* The queue can be dropped during the wait below */
++    _gl_sync_ref (tmp);
+     _gl_sync_release_buffer (tmp, wait);
+ 
+     /* Frames are currently pushed in order and waits need to be performed
+@@ -1208,10 +1233,16 @@ _amc_gl_iterate_queue_unlocked (GstGLSyncMeta * sync_meta, gboolean wait)
+     if (!_amc_gl_possibly_wait_for_gl_sync (tmp, end_time))
+       ret = FALSE;
+ 
++    if (sync->generation != sync->sink->gl_generation) {
++      _gl_sync_unref (tmp);
++      return TRUE;
++    }
++
+     _gl_sync_render_unlocked (tmp);
+ 
+     g_queue_pop_head (tmp->sink->gl_queue);
+     _gl_sync_unref (tmp);
++    _gl_sync_unref (tmp);
+   }
+ 
+   return ret;
+@@ -1267,6 +1298,7 @@ _amc_gl_copy (GstGLSyncMeta * src, GstBuffer * sbuffer, GstGLSyncMeta * dest,
+   tmp->oes_mem = (GstGLMemory *) gst_memory_ref ((GstMemory *) sync->oes_mem);
+   tmp->surface = g_object_ref (sync->surface);
+   tmp->gl_frame_no = sync->gl_frame_no;
++  tmp->generation = sync->generation;
+   tmp->released_ts = sync->released_ts;
+   tmp->result = sync->result;
+   _gl_sync_result_ref (tmp->result);
+@@ -1492,6 +1524,7 @@ retry:
+ 
+     self->gl_pushed_frame_count++;
+     sync->gl_frame_no = self->gl_pushed_frame_count;
++    sync->generation = self->gl_generation;
+     g_queue_push_tail (self->gl_queue, _gl_sync_ref (sync));
+ 
+     if (first_buffer) {
+@@ -1782,6 +1815,7 @@ gst_amc_video_dec_stop (GstVideoDecoder * decoder)
+   GST_DEBUG_OBJECT (self, "Stopping decoder");
+   self->flushing = TRUE;
+   if (self->started) {
++    gst_amc_video_dec_drop_gl_queue (self);
+     gst_amc_codec_flush (self->codec, &err);
+     if (err)
+       GST_ELEMENT_WARNING_FROM_ERROR (self, err);
+@@ -1791,6 +1825,8 @@ gst_amc_video_dec_stop (GstVideoDecoder * decoder)
+     self->started = FALSE;
+   }
+   gst_pad_stop_task (GST_VIDEO_DECODER_SRC_PAD (decoder));
++  /* The task may have pushed one more */
++  gst_amc_video_dec_drop_gl_queue (self);
+ 
+   self->downstream_flow_ret = GST_FLOW_FLUSHING;
+   self->drained = TRUE;
+@@ -2097,6 +2133,7 @@ gst_amc_video_dec_flush (GstVideoDecoder * decoder)
+   GST_PAD_STREAM_LOCK (GST_VIDEO_DECODER_SRC_PAD (self));
+   GST_PAD_STREAM_UNLOCK (GST_VIDEO_DECODER_SRC_PAD (self));
+   GST_VIDEO_DECODER_STREAM_LOCK (self);
++  gst_amc_video_dec_drop_gl_queue (self);
+   gst_amc_codec_flush (self->codec, &err);
+   if (err)
+     GST_ELEMENT_WARNING_FROM_ERROR (self, err);
+diff --git a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h
+index af3e000..33bb6a0 100644
+--- a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h
++++ b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h
+@@ -110,6 +110,7 @@ struct _GstAmcVideoDec
+   guint gl_ready_frame_count;  /* n buffers ready for GL access */
+   guint gl_released_frame_count;  /* n buffers released */
+   GQueue *gl_queue;
++  guint gl_generation;          /* of the codec's output buffers */
+ };
+ 
+ struct _GstAmcVideoDecClass
