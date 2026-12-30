@@ -1,7 +1,7 @@
-From 0d2cedaeca82cca74907f61084067462e2236430 Mon Sep 17 00:00:00 2001
+From 7c90bc325e576475c7ae1cbe3d1435b75a5445c0 Mon Sep 17 00:00:00 2001
 From: Jan Schmidt <jan@centricular.com>
 Date: Thu, 18 Jun 2026 15:23:42 +1000
-Subject: [PATCH 28/28] adaptivedemux: Set tsdemux ignore-continuity-counter
+Subject: [PATCH 28/29] adaptivedemux: Set tsdemux ignore-continuity-counter
  property
 
 Check for the new ignore-continuity-counter property and set it

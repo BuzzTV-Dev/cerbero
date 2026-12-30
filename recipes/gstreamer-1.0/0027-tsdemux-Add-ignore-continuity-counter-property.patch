@@ -1,7 +1,7 @@
-From e82de9ea653296665b10f066810efd951299b3e6 Mon Sep 17 00:00:00 2001
+From de2ad306447909d6a089a860e62b3d558529bc51 Mon Sep 17 00:00:00 2001
 From: Jan Schmidt <jan@centricular.com>
 Date: Thu, 18 Jun 2026 15:03:46 +1000
-Subject: [PATCH 27/28] tsdemux: Add ignore-continuity-counter property
+Subject: [PATCH 27/29] tsdemux: Add ignore-continuity-counter property
 
 Add a property for explicitly ignoring mismatched / broken
 continuity counters, for use in HLS playback where some streams

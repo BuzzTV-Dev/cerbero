@@ -1,0 +1,34 @@
+From 88918e23c7ab05e833fd101d432dd8d5b848a2b3 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Wed, 30 Dec 2026 21:31:56 +0200
+Subject: [PATCH 29/29] mpegtsdemux: find the first section when ignoring
+ counters
+
+With ignore-continuity-counter set, the first packet of a section PID was
+taken for one that continues a section. The data before its pointer was
+then parsed as a section and the section after it was lost. A stream whose
+PMT packets all have a pointer, as when several are packed back to back,
+never found its program.
+---
+ .../gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c    | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
+index 537814f..c81dad9 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
+@@ -1043,9 +1043,11 @@ mpegts_packetizer_push_section (MpegTSPacketizer2 * packetizer,
+   if (packet->payload_unit_start_indicator)
+     pointer = *data++;
+ 
+-  if (!packetizer->ignore_continuity_counter
+-      && (stream->continuity_counter == CONTINUITY_UNSET
+-          || (stream->continuity_counter + 1) % 16 != packet_cc)) {
++  /* An unset counter isn't a wrong one: no section is being collected, so there
++   * is nothing the data before the pointer could belong to */
++  if (stream->continuity_counter == CONTINUITY_UNSET
++      || (!packetizer->ignore_continuity_counter
++          && (stream->continuity_counter + 1) % 16 != packet_cc)) {
+     if (stream->continuity_counter != CONTINUITY_UNSET) {
+       GST_WARNING ("PID 0x%04x section discontinuity (%d vs %d)", packet->pid,
+           stream->continuity_counter, packet_cc);
