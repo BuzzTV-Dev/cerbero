@@ -1062,11 +1062,33 @@ Upstream's 1.28 branch has the two faults, and main still has the first.
   `gst_gl_display_add_context`. It looks a thread up among the display's contexts,
   and unreferenced the thread of each one that didn't match. A context has no thread
   until it is activated, nor once it has shut down, so one player starting while
-  another stopped could crash. This code is shared with iOS.
+  another stopped could crash. The iOS framework holds this code too, but BuzzTV's
+  player there makes no GL context.
 - **0023.** When the first frame couldn't be released to the surface, as when the
   codec is stopped at that moment, the decoder's loop freed the frame's buffer while
   holding `gl_lock`. Freeing it waits for the GL thread, which was waiting for that
   lock. The decoder could then never be stopped, and the app abandoned the player
   after 5.5 seconds.
+
+The Android SDK 1.28.9.16 with these two is built, not published (run 52778023531).
+
+## 26. A slot added while decodebin3 stops (trial 1.28.9.17)
+
+On the same phone, 1.28.9.16 hung on the third channel, in another place, and the
+app opened nothing after that.
+
+- **0024.** An input could add a multiqueue slot while `decodebin3` went to READY.
+  That hung the stop for good, in two ways: freeing the late slot joined its thread
+  while holding the selection lock the thread was waiting for (the phone's hang), or
+  the slot waited for the multiqueue's state lock while stopping the multiqueue
+  joined threads waiting for the selection lock. No slot is added any more once the
+  stop has begun. Upstream's 1.28 and main have this fault. iOS uses the same code.
+
+Host check, with delays added where a slot is made and where its thread takes the
+lock, and stops at random moments: 9 hangs in about 1130 stops without the patch,
+none in about 1060 with it. Both ways of hanging were seen without it.
+
+The 24 patches apply to upstream a9657aa and give tree
+`a955fdaa5b731a4fc3fe8a15bb3f2a674444ae71`.
 
 Production app pins and defaults are unchanged.

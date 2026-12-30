@@ -1,0 +1,69 @@
+From bfc2383d0473da675b69fcad29d3f0cce34333af Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Wed, 30 Dec 2026 18:02:40 +0200
+Subject: [PATCH] decodebin3: add no slots once stopping
+
+An input could add a multiqueue slot while decodebin3 went to READY. That
+hung the stop for good, in two ways. Freeing the late slot joined its
+thread with the selection lock held, which the thread was waiting for. Or
+the slot waited for the multiqueue's state lock with the selection lock
+held, while stopping the multiqueue joined threads waiting for that lock.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../gst/playback/gstdecodebin3.c               | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c b/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
+index affbac3..bb3930d 100644
+--- a/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
++++ b/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
+@@ -291,6 +291,9 @@ struct _GstDecodebin3
+ 
+   /* Current output collection */
+   DecodebinCollection *output_collection;
++
++  /* Going to READY: no more slots are added */
++  gboolean stopping;
+   /* End of variables protected by selection_lock */
+ 
+   /* Upstream handles stream selection */
+@@ -3774,7 +3777,7 @@ gst_decodebin_get_slot_for_input_stream_locked (GstDecodebin3 * dbin,
+     return empty_slot;
+   }
+ 
+-  if (input_type)
++  if (input_type && !dbin->stopping)
+     return create_new_slot (dbin, input_type);
+ 
+   return NULL;
+@@ -3795,6 +3798,10 @@ gst_decodebin_input_link_to_slot (DecodebinInputStream * input_stream)
+       gst_decodebin_get_slot_for_input_stream_locked (dbin, input_stream);
+ 
+   if (!slot) {
++    if (dbin->stopping) {
++      GST_DEBUG_OBJECT (dbin, "Stopping, leaving the input stream unlinked");
++      return;
++    }
+     GST_ERROR_OBJECT (dbin,
+         "Fatal, could not get a multiqueue slot for input stream");
+     GST_ELEMENT_ERROR (dbin, STREAM, FAILED, (NULL),
+@@ -4774,6 +4781,15 @@ gst_decodebin3_change_state (GstElement * element, GstStateChange transition)
+ 
+   /* Upwards */
+   switch (transition) {
++    case GST_STATE_CHANGE_READY_TO_PAUSED:
++    case GST_STATE_CHANGE_PAUSED_TO_READY:
++      /* Adding a slot needs the multiqueue, and holds the selection lock its
++       * threads may be waiting for. Stopping the multiqueue joins them, so a
++       * slot added meanwhile makes both hang */
++      SELECTION_LOCK (dbin);
++      dbin->stopping = transition == GST_STATE_CHANGE_PAUSED_TO_READY;
++      SELECTION_UNLOCK (dbin);
++      break;
+     default:
+       break;
+   }
+-- 
+2.98.0
+
