@@ -1154,13 +1154,17 @@ every PMT packet has a pointer gave nothing without the patch, and plays with it
 
 - **0032.** All of those last frames were lost with the codec, up to a second of them, and the
   picture was black meanwhile. The decoder waits until downstream has shown them before it
-  closes the codec, for three seconds at most without progress.
+  closes the codec, for three seconds at most without progress. A stop during a change of
+  size doesn't start the decoder's loop again: it could have waited for good, and the stop
+  with it.
 
 Phone checks (Pixel 4a, an HLS film whose server is silent for 20 seconds, so its quality
-changes): without 0030 the change ended the stream in 2 of 4 runs, with its first form in
-none. Its final form, 0031 and 0032 are not checked on a phone yet.
+changes): without 0030 the change ended the stream in 2 of 4 runs. Without 0032 the picture
+was black for 0.9 seconds at each change. With all three, the screen recordings of 3 runs
+show no black picture and no gap over 0.12 seconds. (Those ran 0032 before its part about a
+stop was added.)
 
 The 32 patches apply to upstream a9657aa and give tree
-`d4ada0e23849cad8420e03eab983c3d059a184f8`.
+`717bfb10a948b720a7af34290e76d99c229f93f3`.
 
 Production app pins and defaults are unchanged.
