@@ -1,0 +1,378 @@
+From 0f7b85f90c2b5d135a3780d11bb5536925da7fe2 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Mon, 21 Dec 2026 23:02:38 +0200
+Subject: [PATCH] mpegtsdemux: keep byte/time estimates right after push mode
+ seeks
+
+Two faults spoiled them once a stream had been seeked:
+
+- The first PAT after a flush became the reference offset, although a soft
+  flush keeps the PCRs observed before it, which are measured from the
+  first one. A 300-second file then claimed to last 20210 seconds.
+- ts_to_offset() interpolated between neighbouring groups of PCRs. Seeks
+  leave groups that overlap, whose gap is negative and wraps: after seeks to
+  150 and 147 seconds, one to 183 asked for byte 881002637 of 28876988, and
+  the stream ended.
+
+Keep the reference offset for as long as the observations, and look for the
+closest observation on either side of the target among all of them. Past the
+last one, use the bitrate of everything up to it.
+---
+ .../gst/mpegtsdemux/mpegtsbase.c              |   7 +-
+ .../gst/mpegtsdemux/mpegtspacketizer.c        | 124 ++++++--------
+ .../tests/check/elements/mpegtsdemux.c        | 154 ++++++++++++++++++
+ 3 files changed, 205 insertions(+), 80 deletions(-)
+
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c
+index 1af614e4bd..7141d7d82d 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtsbase.c
+@@ -1307,8 +1307,11 @@ mpegts_base_handle_psi (MpegTSBase * base, GstMpegtsSection * section)
+       if (base->seen_pat == FALSE) {
+         base->seen_pat = TRUE;
+         GST_DEBUG ("First PAT offset: %" G_GUINT64_FORMAT, section->offset);
+-        mpegts_packetizer_set_reference_offset (base->packetizer,
+-            section->offset);
++        /* The first PAT after a seek isn't the start of the stream: the PCRs
++         * observed before it are kept, and are measured from the reference */
++        if (base->packetizer->refoffset == -1)
++          mpegts_packetizer_set_reference_offset (base->packetizer,
++              section->offset);
+       }
+       break;
+     case GST_MPEGTS_SECTION_PMT:
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
+index 8c014d4c8f..6163ced161 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/mpegtspacketizer.c
+@@ -123,6 +123,8 @@ flush_observations (MpegTSPacketizer2 * packetizer)
+   }
+   memset (packetizer->pcrtablelut, 0xff, 0x2000);
+   packetizer->lastobsid = 0;
++  /* It belongs to the observations */
++  packetizer->refoffset = -1;
+ }
+ 
+ GstClockTime
+@@ -2488,10 +2490,11 @@ mpegts_packetizer_ts_to_offset (MpegTSPacketizer2 * packetizer,
+     GstClockTime ts, guint16 pcr_pid)
+ {
+   MpegTSPCR *pcrtable;
+-  guint64 res;
+-  PCROffsetGroup *nextgroup = NULL, *prevgroup = NULL;
+-  guint64 querypcr, firstpcr, lastpcr, firstoffset, lastoffset;
+   PCROffsetCurrent *current;
++  PCROffsetGroup *first;
++  PCROffset before, after;
++  gboolean has_after = FALSE;
++  guint64 res, querypcr;
+   GList *tmp;
+ 
+   if (!packetizer->calculate_offset)
+@@ -2509,91 +2512,56 @@ mpegts_packetizer_ts_to_offset (MpegTSPacketizer2 * packetizer,
+ 
+   GST_DEBUG ("Searching offset for ts %" GST_TIME_FORMAT, GST_TIME_ARGS (ts));
+ 
+-  /* First check if we're within the current pending group */
++  /* Find the closest observations on either side. Seeks leave groups that can
++   * overlap, so what is next in the list can be earlier in time: look at every
++   * observation rather than at neighbouring groups. */
+   current = pcrtable->current;
+-  if (current && current->group && (querypcr >= current->group->pcr_offset) &&
+-      querypcr - current->group->pcr_offset <=
+-      current->pending[current->last].pcr) {
+-    GST_DEBUG ("pcr is in current group");
+-    nextgroup = current->group;
+-    goto calculate_points;
+-  }
+-
+-  /* Find the neighbouring groups */
++  first = pcrtable->groups->data;
++  before.pcr = first->pcr_offset;
++  before.offset = first->first_offset;
++  after = before;
+   for (tmp = pcrtable->groups; tmp; tmp = tmp->next) {
+-    nextgroup = (PCROffsetGroup *) tmp->data;
+-
+-    GST_DEBUG ("Trying group PCR %" GST_TIME_FORMAT " (offset %"
+-        G_GUINT64_FORMAT " pcr_offset %" GST_TIME_FORMAT,
+-        GST_TIME_ARGS (PCRTIME_TO_GSTTIME (nextgroup->first_pcr)),
+-        nextgroup->first_offset,
+-        GST_TIME_ARGS (PCRTIME_TO_GSTTIME (nextgroup->pcr_offset)));
+-
+-    /* Check if we've gone too far */
+-    if (nextgroup->pcr_offset > querypcr) {
+-      GST_DEBUG ("pcr is before that group");
+-      break;
+-    }
+-
+-    if (tmp->next == NULL) {
+-      GST_DEBUG ("pcr is beyond last group");
+-      break;
+-    }
+-
+-    prevgroup = nextgroup;
+-
+-    /* Maybe it's in this group */
+-    if (nextgroup->values[nextgroup->last_value].pcr +
+-        nextgroup->pcr_offset >= querypcr) {
+-      GST_DEBUG ("pcr is in that group");
+-      break;
++    PCROffsetGroup *group = tmp->data;
++    guint i, n = group->last_value + 1;
++
++    /* The latest observation of the group being filled isn't in it yet */
++    if (current && current->group == group)
++      n++;
++    for (i = 0; i < n; i++) {
++      PCROffset value = i <= group->last_value ? group->values[i] :
++          current->pending[current->last];
++
++      value.pcr += group->pcr_offset;
++      value.offset += group->first_offset;
++      if (value.pcr <= querypcr) {
++        if (value.pcr >= before.pcr)
++          before = value;
++      } else if (!has_after || value.pcr < after.pcr) {
++        after = value;
++        has_after = TRUE;
++      }
+     }
+   }
+ 
+-calculate_points:
+-
+-  GST_DEBUG ("nextgroup:%p, prevgroup:%p", nextgroup, prevgroup);
+-
+-  if (nextgroup == prevgroup || prevgroup == NULL) {
+-    /* We use the current group to calculate position:
+-     * * if the PCR is within this group
+-     * * if there is only one group to use for calculation
+-     */
+-    GST_DEBUG ("In group or after last one");
+-    lastoffset = firstoffset = nextgroup->first_offset;
+-    lastpcr = firstpcr = nextgroup->pcr_offset;
+-    if (current && nextgroup == current->group) {
+-      lastoffset += current->pending[current->last].offset;
+-      lastpcr += current->pending[current->last].pcr;
+-    } else {
+-      lastoffset += nextgroup->values[nextgroup->last_value].offset;
+-      lastpcr += nextgroup->values[nextgroup->last_value].pcr;
++  res = before.offset;
++  if (querypcr > before.pcr) {
++    if (has_after) {
++      GST_DEBUG ("Between two observations");
++      /* Unless the PCRs were reset in between */
++      if (after.offset > before.offset)
++        res += gst_util_uint64_scale (querypcr - before.pcr,
++            after.offset - before.offset, after.pcr - before.pcr);
++    } else if (before.pcr > first->pcr_offset &&
++        before.offset > first->first_offset) {
++      GST_DEBUG ("After every observation, using the overall bitrate");
++      res += gst_util_uint64_scale (querypcr - before.pcr,
++          before.offset - first->first_offset,
++          before.pcr - first->pcr_offset);
+     }
+-  } else {
+-    GST_DEBUG ("Between group");
+-    lastoffset = nextgroup->first_offset;
+-    lastpcr = nextgroup->pcr_offset;
+-    firstoffset =
+-        prevgroup->values[prevgroup->last_value].offset +
+-        prevgroup->first_offset;
+-    firstpcr =
+-        prevgroup->values[prevgroup->last_value].pcr + prevgroup->pcr_offset;
+   }
+ 
+   PACKETIZER_GROUP_UNLOCK (packetizer);
+ 
+-  GST_DEBUG ("Using prev PCR %" G_GUINT64_FORMAT " offset %" G_GUINT64_FORMAT,
+-      firstpcr, firstoffset);
+-  GST_DEBUG ("Using last PCR %" G_GUINT64_FORMAT " offset %" G_GUINT64_FORMAT,
+-      lastpcr, lastoffset);
+-
+-  res = firstoffset;
+-  if (querypcr < firstpcr)
+-    querypcr = firstpcr;
+-  else if (lastpcr != firstpcr)
+-    res += gst_util_uint64_scale (querypcr - firstpcr,
+-        lastoffset - firstoffset, lastpcr - firstpcr);
+-
+   GST_DEBUG ("Returning offset %" G_GUINT64_FORMAT " for ts %"
+       GST_TIME_FORMAT, res, GST_TIME_ARGS (ts));
+ 
+diff --git a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+index c7e79e1da5..c2b322f149 100644
+--- a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
++++ b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+@@ -744,6 +744,159 @@ GST_START_TEST (test_tsdemux_seek_keeps_its_segment_when_old_data_races_it)
+ 
+ GST_END_TEST;
+ 
++/* A stream of constant bitrate, so that every time has one right byte offset:
++ * 10 packets each 100ms (PAT, PMT, PCR and padding), 18800 bytes a second. */
++#define CBR_CELL (10 * PACKETSIZE)
++#define CBR_RATE (10 * CBR_CELL)
++#define CBR_SECONDS 300
++
++static GstBuffer *
++tsdemux_cbr_cells (guint first, guint n)
++{
++  /* aac_ts: PAT, PMT, then the audio, whose first packet has the PCR */
++  const guint8 *pcr_packet = aac_ts + 2 * PACKETSIZE;
++  guint64 first_pcr = ((guint64) pcr_packet[6] << 25) | (pcr_packet[7] << 17) |
++      (pcr_packet[8] << 9) | (pcr_packet[9] << 1) | (pcr_packet[10] >> 7);
++  guint8 *data = g_malloc (n * CBR_CELL);
++  GstBuffer *buffer;
++  guint i, j;
++
++  memset (data, 0xff, n * CBR_CELL);
++  for (i = 0; i < n; i++) {
++    guint8 *cell = data + i * CBR_CELL;
++    guint64 pcr = first_pcr + (guint64) (first + i) * 9000;
++
++    memcpy (cell, aac_ts, 2 * PACKETSIZE);
++    for (j = 0; j < 2; j++)
++      cell[j * PACKETSIZE + 3] =
++          (cell[j * PACKETSIZE + 3] & 0xf0) | ((first + i) & 0x0f);
++    if (first + i == 0) {
++      memcpy (cell + 2 * PACKETSIZE, pcr_packet, 3 * PACKETSIZE);
++      j = 5;
++    } else {
++      guint8 *packet = cell + 2 * PACKETSIZE;
++
++      memcpy (packet, pcr_packet, 3);
++      packet[1] &= 0x1f;
++      packet[3] = 0x20;
++      packet[4] = 183;
++      packet[5] = 0x10;
++      packet[6] = pcr >> 25;
++      packet[7] = pcr >> 17;
++      packet[8] = pcr >> 9;
++      packet[9] = pcr >> 1;
++      packet[10] = ((pcr & 1) << 7) | 0x7e;
++      packet[11] = 0;
++      j = 3;
++    }
++    for (; j < 10; j++) {
++      guint8 *packet = cell + j * PACKETSIZE;
++
++      packet[0] = 0x47;
++      packet[1] = 0x1f;
++      packet[2] = 0xff;
++      packet[3] = 0x10;
++    }
++  }
++  buffer = gst_buffer_new_wrapped (data, n * CBR_CELL);
++  GST_BUFFER_OFFSET (buffer) = (guint64) first *CBR_CELL;
++  return buffer;
++}
++
++static GstPadProbeReturn
++tsdemux_cbr_query (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
++{
++  GstQuery *query = GST_PAD_PROBE_INFO_QUERY (info);
++  GstFormat format;
++
++  if (GST_QUERY_TYPE (query) != GST_QUERY_DURATION)
++    return GST_PAD_PROBE_OK;
++  gst_query_parse_duration (query, &format, NULL);
++  if (format != GST_FORMAT_BYTES)
++    return GST_PAD_PROBE_OK;
++  gst_query_set_duration (query, format, (gint64) CBR_SECONDS * CBR_RATE);
++  return GST_PAD_PROBE_HANDLED;
++}
++
++/* An HTTP server with ranges: refuses TIME seeks and flushes for BYTES ones. */
++static gboolean
++tsdemux_cbr_seek_event (GstPad * pad, GstObject * parent, GstEvent * event)
++{
++  gint64 *offset = g_object_get_data (G_OBJECT (pad), "cbr-offset");
++  GstSegment segment;
++  GstFormat format;
++
++  if (GST_EVENT_TYPE (event) != GST_EVENT_SEEK) {
++    gst_event_unref (event);
++    return TRUE;
++  }
++  gst_event_parse_seek (event, NULL, &format, NULL, NULL, offset, NULL, NULL);
++  gst_event_unref (event);
++  if (format != GST_FORMAT_BYTES)
++    return FALSE;
++  gst_pad_push_event (pad, gst_event_new_flush_start ());
++  gst_pad_push_event (pad, gst_event_new_flush_stop (TRUE));
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  segment.start = segment.position = segment.time = *offset;
++  gst_pad_push_event (pad, gst_event_new_segment (&segment));
++  return TRUE;
++}
++
++/* The demuxer estimates both from the PCRs it has seen, which after some seeks
++ * are in several places, out of order and overlapping. */
++GST_START_TEST (test_tsdemux_seeks_do_not_spoil_the_estimates)
++{
++  GstHarness *h = gst_harness_new_with_padnames ("tsdemux", "sink", NULL);
++  /* 147 plays on over where 150 began, and 60 ends it; 183 is then past
++   * everything seen, after two groups that overlap */
++  const guint targets[] = { 150, 147, 60, 183, 240, 100 };
++  GstSegment segment;
++  gint64 offset = 0;
++  guint i;
++
++  gst_harness_set_src_caps_str (h, "video/mpegts,systemstream=true");
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  gst_harness_push_event (h, gst_event_new_segment (&segment));
++  g_signal_connect (h->element, "pad-added",
++      G_CALLBACK (tsdemux_simple_pad_added), h);
++  gst_pad_add_probe (h->srcpad, GST_PAD_PROBE_TYPE_QUERY_UPSTREAM,
++      tsdemux_cbr_query, NULL, NULL);
++  g_object_set_data (G_OBJECT (h->srcpad), "cbr-offset", &offset);
++  gst_pad_set_event_function (h->srcpad, tsdemux_cbr_seek_event);
++
++  for (i = 0; i <= G_N_ELEMENTS (targets); i++) {
++    gint64 duration, expected;
++    GstBuffer *buffer = tsdemux_cbr_cells (offset / CBR_CELL, 50);
++
++    /* As a source marks its first buffer after a seek */
++    if (i > 0)
++      GST_BUFFER_FLAG_SET (buffer, GST_BUFFER_FLAG_DISCONT);
++    fail_unless_equals_int (gst_harness_push (h, buffer), GST_FLOW_OK);
++    fail_unless (gst_pad_peer_query_duration (h->sinkpad, GST_FORMAT_TIME,
++            &duration));
++    GST_INFO ("after %u seeks: duration %" GST_TIME_FORMAT, i,
++        GST_TIME_ARGS (duration));
++    fail_unless (ABS (duration - CBR_SECONDS * GST_SECOND) < 3 * GST_SECOND,
++        "duration %" GST_TIME_FORMAT " after %u seeks",
++        GST_TIME_ARGS (duration), i);
++    if (i == G_N_ELEMENTS (targets))
++      break;
++    fail_unless (gst_pad_push_event (h->sinkpad,
++            gst_event_new_seek (1.0, GST_FORMAT_TIME,
++                GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
++                GST_SEEK_TYPE_SET, targets[i] * GST_SECOND,
++                GST_SEEK_TYPE_NONE, -1)));
++    /* It starts reading 2.5 seconds early */
++    expected = (gint64) targets[i] * CBR_RATE - 5 * CBR_RATE / 2;
++    fail_unless (ABS (offset - expected) < CBR_RATE,
++        "seek to %us read from byte %" G_GINT64_FORMAT ", not %"
++        G_GINT64_FORMAT, targets[i], offset, expected);
++  }
++  gst_harness_teardown (h);
++}
++
++GST_END_TEST;
++
+ GST_START_TEST (test_tsdemux_accurate_seek_target_expires)
+ {
+   GstHarness *h = tsdemux_live_harness_flags (LIVE_QUERY_BYTE_SEEKING);
+@@ -1661,6 +1814,7 @@ mpegtsdemux_suite (void)
+   tcase_add_test (tc, test_tsdemux_keyunit_hard_flush_during_discovery);
+   tcase_add_test (tc, test_tsdemux_retained_keyunit_without_repeated_headers);
+   tcase_add_test (tc, test_tsdemux_seek_keeps_its_segment_when_old_data_races_it);
++  tcase_add_test (tc, test_tsdemux_seeks_do_not_spoil_the_estimates);
+   tcase_add_test (tc, test_tsdemux_accurate_seek_target_expires);
+   tcase_add_test (tc, test_tsdemux_accurate_seek_waits_for_refill);
+   tcase_add_test (tc, test_tsdemux_ignore_pcr_rollover);
+-- 
+2.56.1
+

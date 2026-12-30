@@ -1,0 +1,162 @@
+From a43e49fbe5504c07258a5a64b3fe1d218283f357 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Wed, 30 Dec 2026 22:43:57 +0200
+Subject: [PATCH] amcvideodec: let downstream show its frames before closing
+ the codec
+
+On a change of size the codec was drained and closed at once. The frames
+downstream still had queued are in the codec's buffers, so all of them were
+lost: up to a second of black picture at every quality change of an
+adaptive stream.
+
+Wait until they have been shown. Not while flushing or stopping, and not
+for longer than three seconds of playing without any being shown.
+
+When the element is stopping, the state change flushes the codec from
+another thread, so leave the codec alone then. Starting the srcpad loop
+after that flush could also leave it waiting for good, and the stop with
+it: don't start it once the element is stopping.
+---
+ .../sys/androidmedia/gstamcvideodec.c         | 79 ++++++++++++++++---
+ .../sys/androidmedia/gstamcvideodec.h         |  2 +
+ 2 files changed, 71 insertions(+), 10 deletions(-)
+
+diff --git a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
+index e156a44..db9ecc5 100644
+--- a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
++++ b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.c
+@@ -605,11 +605,17 @@ gst_amc_video_dec_change_state (GstElement * element, GstStateChange transition)
+       self->downstream_flow_ret = GST_FLOW_OK;
+       self->draining = FALSE;
+       self->started = FALSE;
++      g_mutex_lock (&self->gl_lock);
++      self->stopping = FALSE;
++      g_mutex_unlock (&self->gl_lock);
+       break;
+     case GST_STATE_CHANGE_PAUSED_TO_PLAYING:
+       break;
+     case GST_STATE_CHANGE_PAUSED_TO_READY:
++      g_mutex_lock (&self->gl_lock);
++      self->stopping = TRUE;
+       self->flushing = TRUE;
++      g_mutex_unlock (&self->gl_lock);
+       if (self->started) {
+         gst_amc_video_dec_drop_gl_queue (self);
+         gst_amc_codec_flush (self->codec, &err);
+@@ -1822,6 +1828,60 @@ gst_amc_video_dec_stop (GstVideoDecoder * decoder)
+   return TRUE;
+ }
+ 
++/* Start the srcpad loop again, unless the element is stopping meanwhile: that
++ * has flushed the codec already, and nothing would wake the loop up again */
++static void
++gst_amc_video_dec_restart_loop (GstAmcVideoDec * self)
++{
++  g_mutex_lock (&self->gl_lock);
++  if (self->stopping) {
++    GST_DEBUG_OBJECT (self, "Stopping, not starting the loop");
++  } else {
++    self->flushing = FALSE;
++    self->downstream_flow_ret = GST_FLOW_OK;
++    gst_pad_start_task (GST_VIDEO_DECODER_SRC_PAD (self),
++        (GstTaskFunction) gst_amc_video_dec_loop, self, NULL);
++  }
++  g_mutex_unlock (&self->gl_lock);
++}
++
++/* How long downstream may show none of the frames it holds while playing */
++#define GL_QUEUE_STALLED (3 * G_TIME_SPAN_SECOND)
++#define GL_QUEUE_POLL (20 * G_TIME_SPAN_MILLISECOND)
++
++/* Wait until downstream has shown the frames it holds. They are in the codec's
++ * buffers, which are gone once it is closed. Not while flushing, and downstream
++ * doesn't show any while paused. */
++static void
++gst_amc_video_dec_wait_for_gl_queue (GstAmcVideoDec * self)
++{
++  GstPad *sinkpad = GST_VIDEO_DECODER_SINK_PAD (self);
++  struct gl_sync *head = NULL;
++  gint64 stalled = 0;
++
++  GST_VIDEO_DECODER_STREAM_UNLOCK (self);
++  g_mutex_lock (&self->gl_lock);
++  while (!g_queue_is_empty (self->gl_queue) && !self->flushing
++      && !GST_PAD_IS_FLUSHING (sinkpad)) {
++    if (g_queue_peek_head (self->gl_queue) != head) {
++      head = g_queue_peek_head (self->gl_queue);
++      stalled = 0;
++    } else if (GST_STATE (self) == GST_STATE_PLAYING) {
++      stalled += GL_QUEUE_POLL;
++    }
++    if (stalled > GL_QUEUE_STALLED) {
++      GST_WARNING_OBJECT (self, "Downstream shows no more frames, dropping %u",
++          g_queue_get_length (self->gl_queue));
++      break;
++    }
++    g_mutex_unlock (&self->gl_lock);
++    g_usleep (GL_QUEUE_POLL);
++    g_mutex_lock (&self->gl_lock);
++  }
++  g_mutex_unlock (&self->gl_lock);
++  GST_VIDEO_DECODER_STREAM_LOCK (self);
++}
++
+ static gboolean
+ gst_amc_video_dec_set_format (GstVideoDecoder * decoder,
+     GstVideoCodecState * state)
+@@ -1885,6 +1945,13 @@ gst_amc_video_dec_set_format (GstVideoDecoder * decoder,
+ 
+   if (needs_disable && is_format_change) {
+     gst_amc_video_dec_drain (self);
++    gst_amc_video_dec_wait_for_gl_queue (self);
++    if (self->flushing) {
++      /* The element is stopping, and the state change is using the codec */
++      GST_DEBUG_OBJECT (self, "Flushing, keeping the codec");
++      g_free (codec_data);
++      return TRUE;
++    }
+     GST_VIDEO_DECODER_STREAM_UNLOCK (self);
+     gst_amc_video_dec_stop (GST_VIDEO_DECODER (self));
+     GST_VIDEO_DECODER_STREAM_LOCK (self);
+@@ -2080,11 +2147,7 @@ gst_amc_video_dec_set_format (GstVideoDecoder * decoder,
+   self->input_state = gst_video_codec_state_ref (state);
+   self->input_state_changed = TRUE;
+ 
+-  /* Start the srcpad loop again */
+-  self->flushing = FALSE;
+-  self->downstream_flow_ret = GST_FLOW_OK;
+-  gst_pad_start_task (GST_VIDEO_DECODER_SRC_PAD (self),
+-      (GstTaskFunction) gst_amc_video_dec_loop, decoder, NULL);
++  gst_amc_video_dec_restart_loop (self);
+ 
+   return TRUE;
+ }
+@@ -2116,14 +2179,10 @@ gst_amc_video_dec_flush (GstVideoDecoder * decoder)
+   gst_amc_codec_flush (self->codec, &err);
+   if (err)
+     GST_ELEMENT_WARNING_FROM_ERROR (self, err);
+-  self->flushing = FALSE;
+ 
+-  /* Start the srcpad loop again */
+   self->last_upstream_ts = 0;
+   self->drained = TRUE;
+-  self->downstream_flow_ret = GST_FLOW_OK;
+-  gst_pad_start_task (GST_VIDEO_DECODER_SRC_PAD (self),
+-      (GstTaskFunction) gst_amc_video_dec_loop, decoder, NULL);
++  gst_amc_video_dec_restart_loop (self);
+ 
+   GST_DEBUG_OBJECT (self, "Flushed decoder");
+ 
+diff --git a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h
+index 196e519..76e1431 100644
+--- a/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h
++++ b/subprojects/gst-plugins-bad/sys/androidmedia/gstamcvideodec.h
+@@ -80,6 +80,8 @@ struct _GstAmcVideoDec
+    * the first buffer */
+   gboolean started;
+   gboolean flushing;
++  /* Going to READY; protected by gl_lock */
++  gboolean stopping;
+ 
+   GstClockTime last_upstream_ts;
+ 

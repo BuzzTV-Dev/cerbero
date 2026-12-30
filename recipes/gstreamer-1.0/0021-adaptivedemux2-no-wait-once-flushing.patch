@@ -1,0 +1,38 @@
+From ed3951bb1f39c89db9efc0446925f15bea71ba7c Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Mon, 28 Dec 2026 21:45:25 +0200
+Subject: [PATCH] adaptivedemux2: don't wait for data once flushing has started
+
+The output loop releases the tracks lock to push an event. If flushing
+starts then, its signal finds nobody waiting. The loop went on to wait for
+data that never comes, and joining the task hung.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../ext/adaptivedemux2/gstadaptivedemux.c              | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
+index 3968974b88..988f90e2df 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
+@@ -3568,9 +3568,13 @@ restart:
+   all_tracks_empty = TRUE;
+ 
+   if (wait_for_data) {
+-    GST_DEBUG_OBJECT (demux, "Waiting for data");
+-    g_cond_wait (&demux->priv->tracks_add, &demux->priv->tracks_lock);
+-    GST_DEBUG_OBJECT (demux, "Done waiting for data");
++    /* Flushing may have started, and signalled, while the lock was released to
++     * push something downstream */
++    if (!demux->priv->flushing) {
++      GST_DEBUG_OBJECT (demux, "Waiting for data");
++      g_cond_wait (&demux->priv->tracks_add, &demux->priv->tracks_lock);
++      GST_DEBUG_OBJECT (demux, "Done waiting for data");
++    }
+     if (demux->priv->flushing) {
+       ret = GST_FLOW_FLUSHING;
+       goto pause;
+-- 
+2.98.0
+

@@ -1,0 +1,59 @@
+From 73ff95ca012f93ec3afc5c9ceb999d09152325e5 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Mon, 28 Dec 2026 21:43:40 +0200
+Subject: [PATCH] adaptivedemux2: take the scheduler lock to stop the streams
+ on shutdown
+
+PAUSED->READY stopped the streams while the scheduler thread was still
+running callbacks on them:
+
+- It holds the tracks lock and asks for the lock of a download request,
+  which a completing download holds while it asks for the tracks lock: a
+  deadlock.
+- It resets the state, the pending callback, the request and
+  download_active one by one while the scheduler thread sets them, so a
+  stream could start a download on a request in use, which aborts in
+  download_request_set_uri().
+
+A thread waiting for a stream to be prepared has released the scheduler
+lock, so it is still woken up. Mark the loop as stopped before releasing
+the lock, so that nothing starts the streams again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../ext/adaptivedemux2/gstadaptivedemux.c     | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
+index 5d5fc0cb44..3968974b88 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
+@@ -817,11 +817,20 @@ gst_adaptive_demux_change_state (GstElement * element,
+     case GST_STATE_CHANGE_PAUSED_TO_READY:
+       /* Stop the streams first. This wakes any thread waiting in
+        * gst_adaptive_demux2_stream_wait_prepared() so that it can release the
+-       * scheduler and manifest locks before we stop the loop and take them. */
+-      TRACKS_LOCK (demux);
+-      g_queue_foreach (demux->priv->periods,
+-          (GFunc) gst_adaptive_demux_period_stop_tasks, NULL);
+-      TRACKS_UNLOCK (demux);
++       * scheduler and manifest locks before we stop the loop and take them.
++       * With the scheduler lock, as everywhere else: its thread may be in the
++       * middle of a callback that starts a download or finishes one. */
++      if (GST_ADAPTIVE_SCHEDULER_LOCK (demux)) {
++        TRACKS_LOCK (demux);
++        g_queue_foreach (demux->priv->periods,
++            (GFunc) gst_adaptive_demux_period_stop_tasks, NULL);
++        TRACKS_UNLOCK (demux);
++
++        /* Stopped before the lock is released, so that no callback can start the
++         * streams again. Waited for below, without the lock */
++        gst_adaptive_demux_loop_stop (demux->priv->scheduler_task, FALSE);
++        GST_ADAPTIVE_SCHEDULER_UNLOCK (demux);
++      }
+ 
+       gst_adaptive_demux_loop_stop (demux->priv->scheduler_task, TRUE);
+       downloadhelper_stop (demux->download_helper);
+-- 
+2.98.0
+

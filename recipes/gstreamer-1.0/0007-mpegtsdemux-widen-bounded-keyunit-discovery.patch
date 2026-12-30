@@ -1,0 +1,162 @@
+From ecb50bce8d0fd35150e8095cfb30ba2a6aa2f0fe Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Mon, 7 Dec 2026 17:08:54 +0200
+Subject: [PATCH] mpegtsdemux: widen bounded keyunit discovery toward retained
+ floor
+
+---
+ .../gst-plugins-bad/gst/mpegtsdemux/tsdemux.c | 48 +++++++++++++++++--
+ .../tests/check/elements/mpegtsdemux.c        | 28 +++++++++--
+ 2 files changed, 70 insertions(+), 6 deletions(-)
+
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+index 3d9edb7..e545cc2 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+@@ -1130,8 +1130,40 @@ gst_ts_demux_get_pull_size (MpegTSBase * base, guint maximum)
+   GstTSDemux *demux = (GstTSDemux *) base;
+   if (!demux->keyframe_scan)
+     return maximum;
+-  if (base->seek_offset >= demux->keyframe_scan_end)
+-    return 0;
++  if (base->seek_offset >= demux->keyframe_scan_end) {
++    guint64 floor = 0, step, offset;
++    GList *tmp;
++
++    /* A live edge need not contain the next RAP for every video. Search
++     * earlier retained data before declaring that the window has no sync.
++     * Keep the captured end fixed and double the scanned span, so ingest
++     * cannot extend discovery indefinitely and retries do not become quadratic. */
++    if (!gst_ts_demux_get_timeshift_floor (demux, base->out_segment.start,
++            &floor) || demux->last_seek_offset <= floor) {
++      GST_ELEMENT_ERROR (demux, STREAM, DEMUX,
++          ("No retained keyframe is available for this seek"),
++          ("scan start=%" G_GUINT64_FORMAT " floor=%" G_GUINT64_FORMAT
++           " end=%" G_GUINT64_FORMAT,
++              demux->last_seek_offset, floor, demux->keyframe_scan_end));
++      return 0;
++    }
++    step = MAX ((guint64) 200 * base->packetsize,
++        demux->keyframe_scan_end - demux->last_seek_offset);
++    offset = demux->last_seek_offset -
++        MIN (step, demux->last_seek_offset - floor);
++    gst_ts_demux_flush_streams (demux, FALSE);
++    for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
++      TSDemuxStream *stream = tmp->data;
++      stream->needs_keyframe = stream->keyframe_forward;
++      stream->keyframe_pes_offset = G_MAXUINT64;
++      stream->first_pts = GST_CLOCK_TIME_NONE;
++      stream->seeked_pts = stream->seeked_dts = GST_CLOCK_TIME_NONE;
++      stream->need_newsegment = TRUE;
++    }
++    demux->keyframe_common_start = base->out_segment.start;
++    demux->last_seek_offset = base->seek_offset = offset;
++    mpegts_packetizer_flush (base->packetizer, FALSE);
++  }
+   return MIN ((guint64) maximum,
+       demux->keyframe_scan_end - base->seek_offset);
+ }
+@@ -3949,7 +3981,7 @@ gst_ts_demux_push_pending_data (GstTSDemux * demux, TSDemuxStream * stream,
+     GList *tmp;
+     gboolean ready = TRUE;
+     guint idr;
+-    guint64 end;
++    guint64 end = 0;
+ 
+     if (stream->keyframe_forward && stream->needs_keyframe &&
+         GST_CLOCK_TIME_IS_VALID (stream->pts) &&
+@@ -3987,6 +4019,11 @@ gst_ts_demux_push_pending_data (GstTSDemux * demux, TSDemuxStream * stream,
+        * IDR, rather than adding an elementary offset to a transport offset. */
+       if (!keyunit_byte_window (demux, demux->keyframe_restart_offset, &end) ||
+           end < base->seek_offset) {
++        GST_ELEMENT_ERROR (demux, STREAM, DEMUX,
++            ("Buffered keyframe data expired during seek"),
++            ("replay start=%" G_GUINT64_FORMAT " end=%" G_GUINT64_FORMAT
++             " required through=%" G_GUINT64_FORMAT,
++                demux->keyframe_restart_offset, end, base->seek_offset));
+         res = GST_FLOW_ERROR;
+         goto beach;
+       }
+@@ -4028,6 +4065,11 @@ gst_ts_demux_push_pending_data (GstTSDemux * demux, TSDemuxStream * stream,
+       if (stream->pes_offset != stream->keyframe_pes_offset ||
+           !find_h264_idr (stream->data, stream->current_size, &idr) ||
+           idr != stream->keyframe_au_offset) {
++        GST_ELEMENT_ERROR (demux, STREAM, DEMUX,
++            ("Buffered keyframe data changed during seek"),
++            ("PID=0x%04x PES=%" G_GUINT64_FORMAT " expected PES=%"
++             G_GUINT64_FORMAT, bs->pid, stream->pes_offset,
++                stream->keyframe_pes_offset));
+         g_free (stream->data);
+         res = GST_FLOW_ERROR;
+         goto beach;
+diff --git a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+index eff27d5..b17814a 100644
+--- a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
++++ b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+@@ -1253,9 +1253,9 @@ keyunit_hard_restart (KeyUnitSeekState *state, guint mode)
+ }
+ 
+ static void
+-do_test_tsdemux_retained_keyunit_preroll (const gchar *fixture,
++do_test_tsdemux_retained_keyunit_preroll_at (const gchar *fixture,
+     gboolean decoded, gboolean missing_keyframe, guint64 floor_after_pull,
+-    guint hard_flush_mode, gboolean seek_paused)
++    guint hard_flush_mode, gboolean seek_paused, gboolean seek_near_end)
+ {
+   KeyUnitSeekState state = {
+     0,
+@@ -1312,6 +1312,8 @@ do_test_tsdemux_retained_keyunit_preroll (const gchar *fixture,
+         gst_element_get_state (state.pipeline, NULL, NULL, 3 * GST_SECOND),
+         GST_STATE_CHANGE_SUCCESS);
+   }
++  if (seek_near_end)
++    state.size = state.size * 4 / 5;
+   g_atomic_int_set (&state.after_seek, TRUE);
+   query = gst_query_new_buffering (GST_FORMAT_TIME);
+   fail_unless (gst_pad_query (state.video_pad, query));
+@@ -1320,7 +1322,8 @@ do_test_tsdemux_retained_keyunit_preroll (const gchar *fixture,
+   fail_unless (start > 0 && stop > start + GST_MSECOND);
+   fail_unless (gst_element_seek (state.pipeline, 1.0, GST_FORMAT_TIME,
+       GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT, GST_SEEK_TYPE_SET,
+-      start + GST_MSECOND, GST_SEEK_TYPE_NONE, -1));
++      seek_near_end ? stop - GST_MSECOND : start + GST_MSECOND,
++      GST_SEEK_TYPE_NONE, -1));
+   if (seek_paused) {
+     GstState current;
+     fail_unless_equals_int (
+@@ -1383,6 +1386,24 @@ finished:
+   g_free (path);
+ }
+ 
++static void
++do_test_tsdemux_retained_keyunit_preroll (const gchar *fixture,
++    gboolean decoded, gboolean missing_keyframe, guint64 floor_after_pull,
++    guint hard_flush_mode, gboolean seek_paused)
++{
++  do_test_tsdemux_retained_keyunit_preroll_at (fixture, decoded,
++      missing_keyframe, floor_after_pull, hard_flush_mode, seek_paused, FALSE);
++}
++
++GST_START_TEST (test_tsdemux_retained_keyunit_near_live_edge)
++{
++  /* The retained end follows the last RAP. No future IDR is retained yet,
++   * but the preceding GOP still supplies playable video for Go Live. */
++  do_test_tsdemux_retained_keyunit_preroll_at (
++      "tsdemux-keyunit-staggered.ts", TRUE, FALSE, 0, 0, FALSE, TRUE);
++}
++GST_END_TEST;
++
+ GST_START_TEST (test_tsdemux_retained_keyunit_preroll)
+ {
+   do_test_tsdemux_retained_keyunit_preroll (
+@@ -1495,6 +1516,7 @@ mpegtsdemux_suite (void)
+   tcase_add_test (tc, test_tsdemux_buffering_survives_soft_flush);
+   tcase_add_test (tc, test_tsdemux_ring_seek_clamps_preroll);
+   tcase_add_test (tc, test_tsdemux_retained_keyunit_preroll);
++  tcase_add_test (tc, test_tsdemux_retained_keyunit_near_live_edge);
+   tcase_add_test (tc, test_tsdemux_retained_keyunit_staggered_video);
+   tcase_add_test (tc, test_tsdemux_decoded_keyunit_staggered_video);
+   tcase_add_test (tc, test_tsdemux_decoded_keyunit_without_repeated_headers);
+-- 
+2.56.1
+

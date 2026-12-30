@@ -1,0 +1,434 @@
+From 7d50d5fd3dbf2819823f38b9ea18d84b854facb2 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Mon, 7 Dec 2026 19:28:17 +0200
+Subject: [PATCH] adaptivedemux2: apply explicit headers to child requests
+
+---
+ .../ext/adaptivedemux2/downloadhelper.c       |  58 +++++
+ .../ext/adaptivedemux2/downloadhelper.h       |   3 +
+ .../ext/adaptivedemux2/gstadaptivedemux.c     |  20 ++
+ .../ext/adaptivedemux2/meson.build            |  17 ++
+ .../check/elements/adaptive_http_headers.c    | 209 ++++++++++++++++++
+ .../gst-plugins-good/tests/check/meson.build  |   2 +
+ 6 files changed, 309 insertions(+)
+ create mode 100644 subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c
+
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
+index 320320c..57d3a48 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
+@@ -49,6 +49,7 @@ struct DownloadHelper
+ 
+   gchar *referer;
+   gchar *user_agent;
++  GstStructure *extra_headers;
+   SoupCookieJar *cookie_jar;
+ 
+   /* Only allow file:// downloads when the manifest itself is local.
+@@ -860,6 +861,9 @@ downloadhelper_free (DownloadHelper * dh)
+   g_free (dh->referer);
+   g_free (dh->user_agent);
+ 
++  if (dh->extra_headers)
++    gst_structure_free (dh->extra_headers);
++
+   g_free (dh);
+ }
+ 
+@@ -919,6 +923,56 @@ downloadhelper_set_user_agent (DownloadHelper * dh, const gchar * user_agent)
+   g_mutex_unlock (&dh->transfer_lock);
+ }
+ 
++/* Explicit host headers only: never copy automatic Host/Range headers from an
++ * upstream request for a different resource. Each open owns its own copy. */
++void
++downloadhelper_set_extra_headers (DownloadHelper * dh,
++    const GstStructure * headers)
++{
++  GstStructure *copy = headers ? gst_structure_copy (headers) : NULL;
++
++  g_mutex_lock (&dh->transfer_lock);
++  if (dh->extra_headers)
++    gst_structure_free (dh->extra_headers);
++  dh->extra_headers = copy;
++  g_mutex_unlock (&dh->transfer_lock);
++}
++
++GstStructure *
++downloadhelper_get_extra_headers (DownloadHelper * dh)
++{
++  GstStructure *copy;
++
++  g_mutex_lock (&dh->transfer_lock);
++  copy = dh->extra_headers ? gst_structure_copy (dh->extra_headers) : NULL;
++  g_mutex_unlock (&dh->transfer_lock);
++  return copy;
++}
++
++static gboolean
++apply_extra_header (const GstIdStr * name, const GValue * value,
++    gpointer user_data)
++{
++  const gchar *text;
++  const gchar *field = gst_id_str_as_str (name);
++  const gchar *p;
++  SoupMessageHeaders *headers = user_data;
++
++  if (!G_VALUE_HOLDS_STRING (value))
++    return TRUE;
++  text = g_value_get_string (value);
++  if (!text || strpbrk (text, "\r\n"))
++    return TRUE;
++  for (p = field; *p; p++) {
++    if (!g_ascii_isalnum (*p) && !strchr ("!#$%&'*+-.^_`|~", *p))
++      return TRUE;
++  }
++  /* In particular, avoid a second User-Agent beside the inherited one. */
++  _soup_message_headers_remove (headers, field);
++  _soup_message_headers_append (headers, field, text);
++  return TRUE;
++}
++
+ typedef struct
+ {
+   SoupCookieJar *cookie_jar;
+@@ -1274,6 +1328,10 @@ downloadhelper_submit_request (DownloadHelper * dh,
+       _soup_message_headers_append (msg_headers, "User-Agent", dh->user_agent);
+     }
+ 
++    if (dh->extra_headers)
++      gst_structure_foreach_id_str (dh->extra_headers, apply_extra_header,
++          msg_headers);
++
+     transfer_task = transfer_task_new_soup (dh, request, msg, blocking);
+ 
+     g_signal_connect (msg, "restarted", G_CALLBACK (soup_msg_restarted_cb),
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.h b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.h
+index 3262173..7c51f8c 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.h
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.h
+@@ -54,6 +54,9 @@ void downloadhelper_free (DownloadHelper * dh);
+ void downloadhelper_set_allow_file_uris (DownloadHelper * dh, gboolean allow);
+ void downloadhelper_set_referer (DownloadHelper * dh, const gchar *referer);
+ void downloadhelper_set_user_agent (DownloadHelper * dh, const gchar *user_agent);
++void downloadhelper_set_extra_headers (DownloadHelper * dh,
++    const GstStructure * headers);
++GstStructure *downloadhelper_get_extra_headers (DownloadHelper * dh);
+ void downloadhelper_add_cookie (DownloadHelper * dh, const gchar *uri,
+     const gchar *cookie);
+ 
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
+index 2de4b78..121df2a 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux.c
+@@ -151,6 +151,7 @@ enum
+   PROP_BUFFERING_LOW_WATERMARK_FRAGMENTS,
+   PROP_CURRENT_LEVEL_TIME_VIDEO,
+   PROP_CURRENT_LEVEL_TIME_AUDIO,
++  PROP_EXTRA_HEADERS,
+   PROP_LAST
+ };
+ 
+@@ -291,6 +292,14 @@ gst_adaptive_demux_set_property (GObject * object, guint prop_id,
+ {
+   GstAdaptiveDemux *demux = GST_ADAPTIVE_DEMUX (object);
+ 
++  /* The helper owns and locks these separately. Avoid nesting its transfer
++   * lock beneath the demux's object lock. */
++  if (prop_id == PROP_EXTRA_HEADERS) {
++    downloadhelper_set_extra_headers (demux->download_helper,
++        g_value_get_boxed (value));
++    return;
++  }
++
+   GST_OBJECT_LOCK (demux);
+ 
+   switch (prop_id) {
+@@ -353,6 +362,12 @@ gst_adaptive_demux_get_property (GObject * object, guint prop_id,
+ {
+   GstAdaptiveDemux *demux = GST_ADAPTIVE_DEMUX (object);
+ 
++  if (prop_id == PROP_EXTRA_HEADERS) {
++    g_value_take_boxed (value,
++        downloadhelper_get_extra_headers (demux->download_helper));
++    return;
++  }
++
+   GST_OBJECT_LOCK (demux);
+ 
+   switch (prop_id) {
+@@ -435,6 +450,11 @@ gst_adaptive_demux_class_init (GstAdaptiveDemuxClass * klass)
+   gobject_class->get_property = gst_adaptive_demux_get_property;
+   gobject_class->finalize = gst_adaptive_demux_finalize;
+ 
++  g_object_class_install_property (gobject_class, PROP_EXTRA_HEADERS,
++      g_param_spec_boxed ("extra-headers", "Extra request headers",
++          "Explicit string-valued HTTP headers for adaptive child requests",
++          GST_TYPE_STRUCTURE, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
++
+   g_object_class_install_property (gobject_class, PROP_CONNECTION_SPEED,
+       g_param_spec_uint ("connection-speed", "Connection Speed",
+           "Network connection speed to use in kbps (0 = calculate from downloaded"
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/meson.build b/subprojects/gst-plugins-good/ext/adaptivedemux2/meson.build
+index 7ee2671..67b5dca 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/meson.build
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/meson.build
+@@ -108,6 +108,9 @@ plugin_sources += {
+ 
+ # Used for unit tests, so need to be defined even if we skip the subdir
+ adaptivedemux2_dep = dependency('', required : false)
++adaptive_headers_test_dep = dependency('', required : false)
++adaptive_headers_test_sources = files('downloadhelper.c', 'downloadrequest.c',
++  'gstadaptivedemuxutils.c', '../soup/gstsouploader.c')
+ 
+ adaptivedemux2_opt = get_option('adaptivedemux2')
+ if adaptivedemux2_opt.disabled()
+@@ -193,3 +196,17 @@ endif
+ adaptivedemux2_dep = declare_dependency(
+   include_directories : include_directories('.'),
+   dependencies: adaptive_xml2_dep)
++
++# Exercise the same private download helper against a local HTTP server.
++adaptive_headers_test_args = soup_loader_args
++adaptive_headers_test_deps = [gmodule_dep, libdl]
++if host_system == 'windows' or default_library == 'static'
++  adaptive_headers_test_args += soup_linked_target_args
++  adaptive_headers_test_deps += soup_linked_target_deps
++else
++  adaptive_headers_test_deps += soup_dlopen_target_deps
++endif
++adaptive_headers_test_dep = declare_dependency(
++  include_directories: include_directories('.'),
++  compile_args: adaptive_headers_test_args,
++  dependencies: adaptive_headers_test_deps)
+diff --git a/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c b/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c
+new file mode 100644
+index 0000000..abcf45d
+--- /dev/null
++++ b/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c
+@@ -0,0 +1,209 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Private BuzzTV adaptive-request header regression tests. */
++#include <gst/check/gstcheck.h>
++#include <gio/gio.h>
++#include "downloadhelper.h"
++#include "../../../ext/soup/gstsouploader.h"
++
++GST_DEBUG_CATEGORY (adaptivedemux2_debug);
++
++typedef struct
++{
++  GSocketListener *listener;
++  GCancellable *cancel;
++  GPtrArray *requests;
++} HeaderServer;
++
++static gpointer
++record_requests (gpointer data)
++{
++  HeaderServer *server = data;
++
++  while (!g_cancellable_is_cancelled (server->cancel)) {
++    GSocketConnection *connection = g_socket_listener_accept (server->listener,
++        NULL, server->cancel, NULL);
++    GInputStream *input;
++    GString *request;
++    gchar buffer[1024];
++    gssize count;
++    static const gchar response[] =
++        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
++
++    if (!connection)
++      break;
++    g_socket_set_timeout (g_socket_connection_get_socket (connection), 3);
++    input = g_io_stream_get_input_stream (G_IO_STREAM (connection));
++    request = g_string_new (NULL);
++    while (request->len < 16384 &&
++        (count = g_input_stream_read (input, buffer, sizeof (buffer),
++                server->cancel, NULL)) > 0) {
++      g_string_append_len (request, buffer, count);
++      if (strstr (request->str, "\r\n\r\n"))
++        break;
++    }
++    g_ptr_array_add (server->requests, g_string_free (request, FALSE));
++    g_output_stream_write_all (g_io_stream_get_output_stream
++        (G_IO_STREAM (connection)), response, sizeof (response) - 1, NULL,
++        server->cancel, NULL);
++    g_io_stream_close (G_IO_STREAM (connection), NULL, NULL);
++    g_object_unref (connection);
++  }
++  return NULL;
++}
++
++static void
++assert_header (const gchar * request, const gchar * name, const gchar * expected)
++{
++  gchar **lines = g_strsplit (request, "\r\n", -1);
++  guint i, found = 0;
++
++  for (i = 1; lines[i]; i++) {
++    gchar *colon = strchr (lines[i], ':');
++
++    if (!colon)
++      continue;
++    *colon = '\0';
++    if (g_ascii_strcasecmp (lines[i], name) == 0) {
++      found++;
++      fail_unless (expected != NULL, "unexpected header %s", name);
++      fail_unless_equals_string (g_strstrip (colon + 1), expected);
++    }
++  }
++  fail_unless_equals_int (found, expected ? 1 : 0);
++  g_strfreev (lines);
++}
++
++GST_START_TEST (test_downloads_use_latest_explicit_headers)
++{
++  HeaderServer server = { 0 };
++  GstAdaptiveDemuxClock *clock;
++  DownloadHelper *helper;
++  GstStructure *headers;
++  GInetAddress *loopback;
++  GSocketAddress *bind_address, *effective;
++  GThread *thread;
++  guint16 port;
++  guint i;
++  const gchar *paths[] = { "master.m3u8", "variant.m3u8", "variant.m3u8",
++    "segment.ts", "key.bin", "next.ts"
++  };
++
++  GST_DEBUG_CATEGORY_INIT (adaptivedemux2_debug, "adaptive-headers-test", 0,
++      "Adaptive header request regression");
++  fail_unless (gst_soup_load_library ());
++  server.listener = g_socket_listener_new ();
++  server.cancel = g_cancellable_new ();
++  server.requests = g_ptr_array_new_with_free_func (g_free);
++  loopback = g_inet_address_new_loopback (G_SOCKET_FAMILY_IPV4);
++  bind_address = g_inet_socket_address_new (loopback, 0);
++  fail_unless (g_socket_listener_add_address (server.listener, bind_address,
++          G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL, &effective,
++          NULL));
++  port = g_inet_socket_address_get_port (G_INET_SOCKET_ADDRESS (effective));
++  g_object_unref (effective);
++  g_object_unref (bind_address);
++  g_object_unref (loopback);
++  fail_unless (port != 0);
++  thread = g_thread_new ("header-origin", record_requests, &server);
++  clock = gst_adaptive_demux_clock_new ();
++  helper = downloadhelper_new (clock);
++  downloadhelper_set_user_agent (helper, "inherited-agent");
++  fail_unless (downloadhelper_start (helper));
++  headers = gst_structure_new ("headers", "Authorization", G_TYPE_STRING,
++      "Bearer fixture-one", "User-Agent", G_TYPE_STRING, "fixture-agent",
++      "X-Old", G_TYPE_STRING, "old", NULL);
++  downloadhelper_set_extra_headers (helper, headers);
++  gst_structure_free (headers);
++
++  for (i = 0; i < G_N_ELEMENTS (paths); i++) {
++    gchar *uri = g_strdup_printf ("http://127.0.0.1:%u/%s", port, paths[i]);
++    DownloadRequest *request;
++    GError *error = NULL;
++
++    if (i == 4) {
++      headers = gst_structure_new ("headers", "Authorization", G_TYPE_STRING,
++          "Bearer fixture-two", "user-agent", G_TYPE_STRING, "next-agent",
++          "X-New", G_TYPE_STRING, "new", "X-Number", G_TYPE_INT, 7,
++          "X-Line", G_TYPE_STRING, "one\r\nInjected: no", NULL);
++      downloadhelper_set_extra_headers (helper, headers);
++      gst_structure_free (headers);
++    } else if (i == 5) {
++      downloadhelper_set_extra_headers (helper, NULL);
++    }
++    request = downloadhelper_fetch_uri (helper, uri, NULL,
++        DOWNLOAD_FLAG_NONE, &error);
++    fail_unless (error == NULL, "request failed");
++    fail_unless (request != NULL);
++    fail_unless_equals_int (request->status_code, 200);
++    download_request_unref (request);
++    g_free (uri);
++  }
++  downloadhelper_free (helper);
++  gst_adaptive_demux_clock_unref (clock);
++  g_cancellable_cancel (server.cancel);
++  g_thread_join (thread);
++  fail_unless_equals_int (server.requests->len, G_N_ELEMENTS (paths));
++  for (i = 0; i < server.requests->len; i++) {
++    const gchar *request = g_ptr_array_index (server.requests, i);
++
++    assert_header (request, "User-Agent", i < 4 ? "fixture-agent" :
++        i == 4 ? "next-agent" : "inherited-agent");
++    assert_header (request, "Authorization", i < 4 ? "Bearer fixture-one" :
++        i == 4 ? "Bearer fixture-two" : NULL);
++    assert_header (request, "X-Old", i < 4 ? "old" : NULL);
++    assert_header (request, "X-New", i == 4 ? "new" : NULL);
++    assert_header (request, "X-Number", NULL);
++    assert_header (request, "X-Line", NULL);
++    assert_header (request, "Injected", NULL);
++  }
++  g_ptr_array_unref (server.requests);
++  g_object_unref (server.cancel);
++  g_object_unref (server.listener);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_explicit_headers_are_owned_replaced_and_cleared)
++{
++  GstElement *demux = gst_element_factory_make ("hlsdemux2", NULL);
++  GstStructure *headers, *copy = NULL;
++
++  fail_unless (demux != NULL);
++  fail_unless (g_object_class_find_property (G_OBJECT_GET_CLASS (demux),
++          "extra-headers") != NULL,
++      "adaptive child requests need explicit per-open headers");
++  headers = gst_structure_new ("headers", "Authorization", G_TYPE_STRING,
++      "Bearer fixture-one", "User-Agent", G_TYPE_STRING, "fixture-agent", NULL);
++  g_object_set (demux, "extra-headers", headers, NULL);
++  gst_structure_set (headers, "Authorization", G_TYPE_STRING, "mutated", NULL);
++  g_object_get (demux, "extra-headers", &copy, NULL);
++  fail_unless_equals_string (gst_structure_get_string (copy, "Authorization"),
++      "Bearer fixture-one");
++  gst_structure_free (copy);
++  gst_structure_remove_field (headers, "User-Agent");
++  g_object_set (demux, "extra-headers", headers, NULL);
++  g_object_get (demux, "extra-headers", &copy, NULL);
++  fail_unless_equals_string (gst_structure_get_string (copy, "Authorization"),
++      "mutated");
++  fail_if (gst_structure_has_field (copy, "User-Agent"));
++  gst_structure_free (copy);
++  g_object_set (demux, "extra-headers", NULL, NULL);
++  copy = NULL;
++  g_object_get (demux, "extra-headers", &copy, NULL);
++  fail_unless (copy == NULL);
++  gst_structure_free (headers);
++  gst_object_unref (demux);
++}
++GST_END_TEST;
++
++static Suite *
++adaptive_http_headers_suite (void)
++{
++  Suite *suite = suite_create ("adaptive_http_headers");
++  TCase *test = tcase_create ("headers");
++  suite_add_tcase (suite, test);
++  tcase_add_test (test, test_explicit_headers_are_owned_replaced_and_cleared);
++  tcase_add_test (test, test_downloads_use_latest_explicit_headers);
++  return suite;
++}
++
++GST_CHECK_MAIN (adaptive_http_headers);
+diff --git a/subprojects/gst-plugins-good/tests/check/meson.build b/subprojects/gst-plugins-good/tests/check/meson.build
+index 9867e3b..7e3bdb1 100644
+--- a/subprojects/gst-plugins-good/tests/check/meson.build
++++ b/subprojects/gst-plugins-good/tests/check/meson.build
+@@ -43,6 +43,8 @@ good_tests = [
+   [ 'elements/flvdemux', get_option('flv').disabled()],
+   [ 'elements/flvmux', get_option('flv').disabled()],
+   [ 'elements/hlsdemux_m3u8' , not hls_dep.found() or not adaptivedemux2_dep.found(), [hls_dep, adaptivedemux2_dep] ],
++  [ 'elements/adaptive_http_headers', not adaptivedemux2_dep.found(),
++    [adaptive_headers_test_dep], adaptive_headers_test_sources ],
+   [ 'elements/mulawdec', get_option('law').disabled()],
+   [ 'elements/mulawenc', get_option('law').disabled()],
+   [ 'elements/icydemux', get_option('icydemux').disabled()],
+-- 
+2.56.1
+

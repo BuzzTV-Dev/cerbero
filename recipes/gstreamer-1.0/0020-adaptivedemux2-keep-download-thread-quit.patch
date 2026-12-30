@@ -1,0 +1,59 @@
+From fb49083e5bcbb190b45cb9d55cf1bc1c4ba9889b Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Mon, 28 Dec 2026 21:43:49 +0200
+Subject: [PATCH] adaptivedemux2: don't lose the request to quit the download
+ thread
+
+downloadhelper_stop() calls g_main_loop_quit() and joins the thread. Right
+after downloadhelper_start() the thread may not have reached
+g_main_loop_run() yet. The quit is lost then, and the join never returns.
+
+Quit from a source in the loop's context, as the scheduler loop does.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../ext/adaptivedemux2/downloadhelper.c          | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
+index 28b162119e..c106726720 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
+@@ -1160,11 +1160,19 @@ downloadhelper_start (DownloadHelper * dh)
+   return dh->running;
+ }
+ 
++static gboolean
++quit_transfer_loop_cb (gpointer loop)
++{
++  g_main_loop_quit (loop);
++  return G_SOURCE_REMOVE;
++}
++
+ void
+ downloadhelper_stop (DownloadHelper * dh)
+ {
+   int i;
+   GThread *transfer_thread = NULL;
++  GSource *quit_source;
+ 
+   GST_DEBUG ("Stopping DownloadHelper loop");
+ 
+@@ -1178,7 +1186,13 @@ downloadhelper_stop (DownloadHelper * dh)
+     g_cancellable_cancel (transfer->cancellable);
+   }
+ 
+-  g_main_loop_quit (dh->loop);
++  /* Quit from inside the loop: g_main_loop_quit() is lost if the thread hasn't
++   * started running it yet, and joining it would then wait forever */
++  quit_source = g_idle_source_new ();
++  g_source_set_priority (quit_source, G_PRIORITY_HIGH);
++  g_source_set_callback (quit_source, quit_transfer_loop_cb, dh->loop, NULL);
++  g_source_attach (quit_source, dh->transfer_context);
++  g_source_unref (quit_source);
+ 
+   transfer_thread = dh->transfer_thread;
+   dh->transfer_thread = NULL;
+-- 
+2.98.0
+

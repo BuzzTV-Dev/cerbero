@@ -1,0 +1,1461 @@
+From b2440d913b75dbfbf5bcbf8b9168ee4d11d551cc Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Tue, 8 Dec 2026 22:24:52 +0200
+Subject: [PATCH] decodebin3: bound VOD buffering by media time and shared
+ bytes
+
+Keep the requested compressed media horizon across interleave/rate updates,
+with one byte admission budget shared by every stream. Return credits on
+pop, flush, rejected pushes and pad teardown; fail visibly for an oversized
+packet or budget-blocked preroll instead of permitting unbounded growth.
+
+Use a generation-stamped acknowledgement from the actual root pipeline to
+distinguish incomplete preroll from a valid full paused cache. Late pad
+lifecycle changes do not revoke completion; real flushes and element
+restarts invalidate stale acknowledgements.
+
+Expose private decodebin3 policy properties and an opt-in BaseSrc CPU chunk
+cap that bypasses oversized negotiated pools. Defaults retain native
+allocation and buffering. Cover time/rate/interleave, budget cancellation,
+header-only peers, stale acknowledgements and real HTTP allocation pools.
+
+BuzzTV-only patch for buzztv-1.28; not submitted upstream.
+---
+ .../gst/playback/gstdecodebin3.c              |  64 ++-
+ .../tests/check/elements/decodebin.c          |  48 +++
+ .../tests/check/elements/souphttpsrc.c        |  97 ++++-
+ .../gstreamer/libs/gst/base/gstbasesrc.c      |  48 ++-
+ .../plugins/elements/gstmultiqueue.c          | 305 ++++++++++++-
+ .../plugins/elements/gstmultiqueue.h          |  17 +
+ .../tests/check/elements/multiqueue.c         | 408 ++++++++++++++++++
+ 7 files changed, 971 insertions(+), 16 deletions(-)
+
+diff --git a/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c b/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
+index 53feb79..0fabd11 100644
+--- a/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
++++ b/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
+@@ -447,7 +447,11 @@ enum
+ {
+   PROP_0,
+   PROP_CAPS,
+-  PROP_BUZZTV_SOFTWARE_VIDEO_DECODE
++  PROP_BUZZTV_SOFTWARE_VIDEO_DECODE,
++  PROP_BUZZTV_READAHEAD_TIME,
++  PROP_BUZZTV_BUFFER_MAX_BYTES,
++  PROP_BUZZTV_INTERLEAVE_TIMEOUT,
++  PROP_BUZZTV_PREROLL_STATE
+ };
+ 
+ /* signals */
+@@ -664,6 +668,27 @@ gst_decodebin3_class_init (GstDecodebin3Class * klass)
+           "Exclude hardware video decoders for this instance (set before playback)",
+           FALSE, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
+ 
++  g_object_class_install_property (gobject_klass, PROP_BUZZTV_READAHEAD_TIME,
++      g_param_spec_uint64 ("buzztv-readahead-time", "BuzzTV media read-ahead",
++          "Compressed media-time read-ahead for this instance (0=native)",
++          0, G_MAXINT64, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
++          GST_PARAM_MUTABLE_PLAYING));
++  g_object_class_install_property (gobject_klass, PROP_BUZZTV_PREROLL_STATE,
++      g_param_spec_uint64 ("buzztv-preroll-state", "BuzzTV root preroll acknowledgement",
++          "Single bus owner acknowledges actual root-pipeline preroll with the current generation",
++          0, G_MAXUINT64, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
++          GST_PARAM_MUTABLE_PLAYING));
++  g_object_class_install_property (gobject_klass, PROP_BUZZTV_INTERLEAVE_TIMEOUT,
++      g_param_spec_uint64 ("buzztv-interleave-timeout", "BuzzTV interleave guard",
++          "Deadline for budget-blocked first-packet interleave",
++          1, G_MAXINT64, 10 * GST_SECOND, G_PARAM_READWRITE |
++          G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
++  g_object_class_install_property (gobject_klass, PROP_BUZZTV_BUFFER_MAX_BYTES,
++      g_param_spec_uint64 ("buzztv-buffer-max-bytes", "BuzzTV compressed byte budget",
++          "Shared compressed admission budget (set before playback; 0=native)",
++          0, G_MAXINT64, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
++          GST_PARAM_MUTABLE_READY));
++
+   /**
+    * GstDecodebin3::select-stream:
+    * @decodebin: a #GstDecodebin3
+@@ -734,7 +759,7 @@ gst_decodebin3_init (GstDecodebin3 * dbin)
+   /* Create main input */
+   dbin->main_input = gst_decodebin_input_new (dbin, TRUE);
+ 
+-  dbin->multiqueue = gst_element_factory_make ("multiqueue", NULL);
++  dbin->multiqueue = gst_element_factory_make ("multiqueue", "buzztv-vod-buffer");
+   g_object_get (dbin->multiqueue, "min-interleave-time",
+       &dbin->default_mq_min_interleave, NULL);
+   dbin->current_mq_min_interleave = dbin->default_mq_min_interleave;
+@@ -866,6 +891,25 @@ gst_decodebin3_set_property (GObject * object, guint prop_id,
+       dbin->caps = g_value_dup_boxed (value);
+       GST_OBJECT_UNLOCK (dbin);
+       break;
++    case PROP_BUZZTV_READAHEAD_TIME:
++    {
++      guint64 duration = g_value_get_uint64 (value);
++      g_object_set (dbin->multiqueue, "buzztv-readahead-time", duration,
++          "use-buffering", duration != 0, NULL);
++      break;
++    }
++    case PROP_BUZZTV_PREROLL_STATE:
++      g_object_set_property (G_OBJECT (dbin->multiqueue),
++          "buzztv-preroll-state", value);
++      break;
++    case PROP_BUZZTV_INTERLEAVE_TIMEOUT:
++      g_object_set_property (G_OBJECT (dbin->multiqueue),
++          "buzztv-interleave-timeout", value);
++      break;
++    case PROP_BUZZTV_BUFFER_MAX_BYTES:
++      g_object_set_property (G_OBJECT (dbin->multiqueue),
++          "buzztv-buffer-max-bytes", value);
++      break;
+     case PROP_BUZZTV_SOFTWARE_VIDEO_DECODE:
+       g_mutex_lock (&dbin->factories_lock);
+       dbin->software_video_decode = g_value_get_boolean (value);
+@@ -896,6 +940,22 @@ gst_decodebin3_get_property (GObject * object, guint prop_id, GValue * value,
+       g_value_set_boxed (value, dbin->caps);
+       GST_OBJECT_UNLOCK (dbin);
+       break;
++    case PROP_BUZZTV_READAHEAD_TIME:
++      g_object_get_property (G_OBJECT (dbin->multiqueue),
++          "buzztv-readahead-time", value);
++      break;
++    case PROP_BUZZTV_PREROLL_STATE:
++      g_object_get_property (G_OBJECT (dbin->multiqueue),
++          "buzztv-preroll-state", value);
++      break;
++    case PROP_BUZZTV_INTERLEAVE_TIMEOUT:
++      g_object_get_property (G_OBJECT (dbin->multiqueue),
++          "buzztv-interleave-timeout", value);
++      break;
++    case PROP_BUZZTV_BUFFER_MAX_BYTES:
++      g_object_get_property (G_OBJECT (dbin->multiqueue),
++          "buzztv-buffer-max-bytes", value);
++      break;
+     case PROP_BUZZTV_SOFTWARE_VIDEO_DECODE:
+       g_mutex_lock (&dbin->factories_lock);
+       g_value_set_boolean (value, dbin->software_video_decode);
+diff --git a/subprojects/gst-plugins-base/tests/check/elements/decodebin.c b/subprojects/gst-plugins-base/tests/check/elements/decodebin.c
+index 16c4f76..ad1a625 100644
+--- a/subprojects/gst-plugins-base/tests/check/elements/decodebin.c
++++ b/subprojects/gst-plugins-base/tests/check/elements/decodebin.c
+@@ -822,6 +822,53 @@ GST_START_TEST (test_buffering_aggregation)
+ 
+ GST_END_TEST;
+ 
++GST_START_TEST (test_decodebin3_buzztv_readahead_is_per_instance)
++{
++  GstElement *dec = gst_element_factory_make ("decodebin3", NULL);
++  GstElement *other = gst_element_factory_make ("decodebin3", NULL);
++  GstElement *mq;
++  guint64 value;
++  gboolean buffering;
++
++  fail_unless (g_object_class_find_property (G_OBJECT_GET_CLASS (dec),
++          "buzztv-readahead-time") != NULL);
++  fail_unless (g_object_class_find_property (G_OBJECT_GET_CLASS (dec),
++          "buzztv-buffer-max-bytes") != NULL);
++  g_object_set (dec, "buzztv-buffer-max-bytes", (guint64) (1024 * 1024),
++      "buzztv-readahead-time", 8 * GST_SECOND, NULL);
++  mq = gst_bin_get_by_name (GST_BIN (dec), "buzztv-vod-buffer");
++  fail_unless (mq != NULL);
++  g_object_get (mq, "buzztv-readahead-time", &value,
++      "use-buffering", &buffering, NULL);
++  fail_unless_equals_uint64 (value, 8 * GST_SECOND);
++  fail_unless (buffering);
++  g_object_get (mq, "buzztv-buffer-max-bytes", &value, NULL);
++  fail_unless_equals_uint64 (value, 1024 * 1024);
++  g_object_get (other, "buzztv-readahead-time", &value, NULL);
++  fail_unless_equals_uint64 (value, 0);
++  g_object_get (other, "buzztv-buffer-max-bytes", &value, NULL);
++  fail_unless_equals_uint64 (value, 0);
++  g_object_set (dec, "buzztv-interleave-timeout", 30 * GST_MSECOND, NULL);
++  g_object_get (mq, "buzztv-interleave-timeout", &value, NULL);
++  fail_unless_equals_uint64 (value, 30 * GST_MSECOND);
++  g_object_get (dec, "buzztv-preroll-state", &value, NULL);
++  g_object_set (dec, "buzztv-preroll-state", value | 1, NULL);
++  g_object_get (mq, "buzztv-preroll-state", &value, NULL);
++  fail_unless (value & 1);
++  g_object_get (other, "buzztv-preroll-state", &value, NULL);
++  fail_if (value & 1);
++  /* Adaptive download buffering can take over without stacking time windows. */
++  g_object_set (dec, "buzztv-readahead-time", (guint64) 0, NULL);
++  g_object_get (mq, "buzztv-readahead-time", &value,
++      "use-buffering", &buffering, NULL);
++  fail_unless_equals_uint64 (value, 0);
++  fail_if (buffering);
++  gst_object_unref (mq);
++  gst_object_unref (dec);
++  gst_object_unref (other);
++}
++GST_END_TEST;
++
+ static Suite *
+ decodebin_suite (void)
+ {
+@@ -829,6 +876,7 @@ decodebin_suite (void)
+   TCase *tc_chain = tcase_create ("general");
+ 
+   suite_add_tcase (s, tc_chain);
++  tcase_add_test (tc_chain, test_decodebin3_buzztv_readahead_is_per_instance);
+   tcase_add_test (tc_chain, test_text_plain_streams);
+   tcase_add_test (tc_chain, test_reuse_without_decoders);
+   tcase_add_test (tc_chain, test_mp3_parser_loop);
+diff --git a/subprojects/gst-plugins-good/tests/check/elements/souphttpsrc.c b/subprojects/gst-plugins-good/tests/check/elements/souphttpsrc.c
+index 226624c..9fa36ba 100644
+--- a/subprojects/gst-plugins-good/tests/check/elements/souphttpsrc.c
++++ b/subprojects/gst-plugins-good/tests/check/elements/souphttpsrc.c
+@@ -94,6 +94,45 @@ static const char *digest_auth_path = "/digest_auth";
+ static const char *ssl_cert_file = GST_TEST_FILES_PATH "/test-cert.pem";
+ static const char *ssl_key_file = GST_TEST_FILES_PATH "/test-key.pem";
+ 
++static guint buzztv_chunk_cap = 0;
++static gboolean buzztv_offer_pool = FALSE;
++static gboolean buzztv_pool_activated = FALSE;
++static guint buzztv_pool_queries = 0;
++static GstBufferPool *buzztv_offered_pool = NULL;
++static gsize buzztv_max_chunk_seen = 0;
++static guint64 buzztv_total_bytes_seen = 0;
++
++static void
++buzztv_chunk_handoff (GstElement * sink, GstBuffer * buffer, GstPad * pad,
++    gpointer unused)
++{
++  gsize size = gst_buffer_get_size (buffer);
++  buzztv_max_chunk_seen = MAX (buzztv_max_chunk_seen, size);
++  buzztv_total_bytes_seen += size;
++  if (buzztv_offered_pool && gst_buffer_pool_is_active (buzztv_offered_pool))
++    buzztv_pool_activated = TRUE;
++}
++
++static GstPadProbeReturn
++buzztv_offer_oversized_pool (GstPad * pad, GstPadProbeInfo * info, gpointer data)
++{
++  GstQuery *query = gst_pad_probe_info_get_query (info);
++  if (GST_QUERY_TYPE (query) == GST_QUERY_ALLOCATION) {
++    GstStructure *config;
++    GstCaps *caps;
++    gst_query_parse_allocation (query, &caps, NULL);
++    g_clear_object (&buzztv_offered_pool);
++    buzztv_offered_pool = gst_buffer_pool_new ();
++    config = gst_buffer_pool_get_config (buzztv_offered_pool);
++    gst_buffer_pool_config_set_params (config, caps, 1024 * 1024, 1, 4);
++    fail_unless (gst_buffer_pool_set_config (buzztv_offered_pool, config));
++    gst_query_add_allocation_pool (query, buzztv_offered_pool, 1024 * 1024, 1, 4);
++    buzztv_pool_queries++;
++    return GST_PAD_PROBE_HANDLED;
++  }
++  return GST_PAD_PROBE_OK;
++}
++
+ static guint get_port_from_server (SoupServer * server);
+ static SoupServer *run_server (gboolean use_https);
+ 
+@@ -149,9 +188,22 @@ run_test (gboolean use_https, const gchar * path, gint expected)
+ 
+   src = gst_element_factory_make ("souphttpsrc", NULL);
+   fail_unless (src != NULL);
++  if (buzztv_chunk_cap) {
++    fail_unless (g_object_class_find_property (G_OBJECT_GET_CLASS (src),
++            "buzztv-max-blocksize") != NULL);
++    /* Even a later inherited blocksize override cannot bypass the read cap. */
++    g_object_set (src, "buzztv-max-blocksize", buzztv_chunk_cap,
++        "blocksize", 1024 * 1024, NULL);
++  }
+ 
+   sink = gst_element_factory_make ("fakesink", NULL);
+   fail_unless (sink != NULL);
++  if (buzztv_offer_pool) {
++    GstPad *pad = gst_element_get_static_pad (sink, "sink");
++    gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM,
++        buzztv_offer_oversized_pool, NULL, NULL);
++    gst_object_unref (pad);
++  }
+ 
+   gst_bin_add (GST_BIN (pipe), src);
+   gst_bin_add (GST_BIN (pipe), sink);
+@@ -196,6 +248,8 @@ run_test (gboolean use_https, const gchar * path, gint expected)
+     g_object_set (src, "cookies", cookies, NULL);
+   g_object_set (sink, "signal-handoffs", TRUE, NULL);
+   g_signal_connect (sink, "preroll-handoff", G_CALLBACK (handoff_cb), &buf);
++  if (buzztv_chunk_cap || buzztv_offer_pool)
++    g_signal_connect (sink, "handoff", G_CALLBACK (buzztv_chunk_handoff), NULL);
+ 
+   if (user_id != NULL)
+     g_object_set (src, "user-id", user_id, NULL);
+@@ -535,6 +589,46 @@ GST_START_TEST (test_http_retry_limits)
+ }
+ GST_END_TEST;
+ 
++GST_START_TEST (test_buzztv_source_chunk_cap)
++{
++  const guint caps[] = { 4096, 65536 };
++  guint i;
++  for (i = 0; i < G_N_ELEMENTS (caps); i++) {
++    buzztv_chunk_cap = caps[i];
++    buzztv_max_chunk_seen = 0;
++    buzztv_total_bytes_seen = 0;
++    fail_unless (run_test (FALSE, "/buzztv-large", 0));
++    fail_unless_equals_uint64 (buzztv_total_bytes_seen, 4 * 1024 * 1024);
++    fail_unless (buzztv_max_chunk_seen > 0);
++    fail_unless (buzztv_max_chunk_seen <= buzztv_chunk_cap);
++  }
++  buzztv_chunk_cap = 4096;
++  buzztv_offer_pool = TRUE;
++  buzztv_pool_activated = FALSE;
++  buzztv_pool_queries = 0;
++  buzztv_max_chunk_seen = 0;
++  buzztv_total_bytes_seen = 0;
++  fail_unless (run_test (FALSE, "/buzztv-large", 0));
++  fail_unless (buzztv_pool_queries > 0);
++  fail_unless_equals_uint64 (buzztv_total_bytes_seen, 4 * 1024 * 1024);
++  fail_unless (buzztv_max_chunk_seen <= buzztv_chunk_cap);
++  fail_if (buzztv_pool_activated);
++  g_clear_object (&buzztv_offered_pool);
++  /* Omitting the cap retains native negotiated-pool behavior. */
++  buzztv_chunk_cap = 0;
++  buzztv_pool_activated = FALSE;
++  buzztv_pool_queries = 0;
++  buzztv_max_chunk_seen = 0;
++  buzztv_total_bytes_seen = 0;
++  fail_unless (run_test (FALSE, "/buzztv-large", 0));
++  fail_unless_equals_uint64 (buzztv_total_bytes_seen, 4 * 1024 * 1024);
++  fail_unless (buzztv_max_chunk_seen > 65536);
++  fail_unless (buzztv_pool_activated);
++  g_clear_object (&buzztv_offered_pool);
++  buzztv_offer_pool = FALSE;
++}
++GST_END_TEST;
++
+ static Suite *
+ souphttpsrc_suite (void)
+ {
+@@ -551,6 +645,7 @@ souphttpsrc_suite (void)
+   tc_internet = tcase_create ("internet");
+ 
+   suite_add_tcase (s, tc_chain);
++  tcase_add_test (tc_chain, test_buzztv_source_chunk_cap);
+   tcase_add_test (tc_chain, test_first_buffer_has_offset);
+   tcase_add_test (tc_chain, test_redirect_yes);
+   tcase_add_test (tc_chain, test_redirect_no);
+@@ -582,7 +677,7 @@ do_get (SoupServerMessage * msg, const char *path)
+   gboolean send_error_doc = FALSE;
+   char *uri;
+ 
+-  int buflen = 4096;
++  int buflen = !strcmp (path, "/buzztv-large") ? 4 * 1024 * 1024 : 4096;
+ 
+   SoupStatus status = SOUP_STATUS_OK;
+ 
+diff --git a/subprojects/gstreamer/libs/gst/base/gstbasesrc.c b/subprojects/gstreamer/libs/gst/base/gstbasesrc.c
+index c1dd9cf..2a6dbaf 100644
+--- a/subprojects/gstreamer/libs/gst/base/gstbasesrc.c
++++ b/subprojects/gstreamer/libs/gst/base/gstbasesrc.c
+@@ -202,7 +202,8 @@ enum
+   PROP_TYPEFIND,
+ #endif
+   PROP_DO_TIMESTAMP,
+-  PROP_AUTOMATIC_EOS
++  PROP_AUTOMATIC_EOS,
++  PROP_BUZZTV_MAX_BLOCKSIZE
+ };
+ 
+ /* The basesrc implementation need to respect the following locking order:
+@@ -212,6 +213,8 @@ enum
+  */
+ struct _GstBaseSrcPrivate
+ {
++  /* Private opt-in CPU staging policy for BuzzTV HTTP/file sources. */
++  gint buzztv_max_blocksize; /* atomic; 0 preserves native allocation */
+   gboolean discont;             /* STREAM_LOCK */
+   gboolean flushing;            /* LIVE_LOCK */
+ 
+@@ -391,6 +394,12 @@ gst_base_src_class_init (GstBaseSrcClass * klass)
+   gobject_class->set_property = gst_base_src_set_property;
+   gobject_class->get_property = gst_base_src_get_property;
+ 
++  g_object_class_install_property (gobject_class, PROP_BUZZTV_MAX_BLOCKSIZE,
++      g_param_spec_uint ("buzztv-max-blocksize", "BuzzTV source chunk cap",
++          "Bounded default CPU allocation/read for HTTP/file staging (0=native)",
++          0, G_MAXINT, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
++          GST_PARAM_MUTABLE_READY));
++
+   g_object_class_install_property (gobject_class, PROP_BLOCKSIZE,
+       g_param_spec_uint ("blocksize", "Block size",
+           "Size in bytes to read per buffer (-1 = default)", 0, G_MAXUINT,
+@@ -796,6 +805,11 @@ gst_base_src_set_blocksize (GstBaseSrc * src, guint blocksize)
+ {
+   g_return_if_fail (GST_IS_BASE_SRC (src));
+ 
++  {
++    guint cap = g_atomic_int_get (&src->priv->buzztv_max_blocksize);
++    if (cap)
++      blocksize = MIN (blocksize, cap);
++  }
+   GST_OBJECT_LOCK (src);
+   src->blocksize = blocksize;
+   GST_OBJECT_UNLOCK (src);
+@@ -1550,6 +1564,14 @@ gst_base_src_default_alloc (GstBaseSrc * src, guint64 offset,
+   GstAllocator *allocator = NULL;
+   GstAllocationParams params;
+ 
++  {
++    guint cap = g_atomic_int_get (&priv->buzztv_max_blocksize);
++    if (cap) {
++      size = MIN (size, cap);
++      *buffer = gst_buffer_new_allocate (NULL, size, NULL);
++      return *buffer ? GST_FLOW_OK : GST_FLOW_ERROR;
++    }
++  }
+   GST_OBJECT_LOCK (src);
+   if (priv->pool) {
+     pool = gst_object_ref (priv->pool);
+@@ -1599,6 +1621,11 @@ gst_base_src_default_create (GstBaseSrc * src, guint64 offset,
+   GstBuffer *res_buf;
+ 
+   bclass = GST_BASE_SRC_GET_CLASS (src);
++  {
++    guint cap = g_atomic_int_get (&src->priv->buzztv_max_blocksize);
++    if (cap)
++      size = MIN (size, cap);
++  }
+ 
+   if (G_UNLIKELY (!bclass->alloc))
+     goto no_function;
+@@ -2211,6 +2238,10 @@ gst_base_src_set_property (GObject * object, guint prop_id,
+   src = GST_BASE_SRC (object);
+ 
+   switch (prop_id) {
++    case PROP_BUZZTV_MAX_BLOCKSIZE:
++      g_atomic_int_set (&src->priv->buzztv_max_blocksize, g_value_get_uint (value));
++      gst_base_src_set_blocksize (src, gst_base_src_get_blocksize (src));
++      break;
+     case PROP_BLOCKSIZE:
+       gst_base_src_set_blocksize (src, g_value_get_uint (value));
+       break;
+@@ -2243,6 +2274,10 @@ gst_base_src_get_property (GObject * object, guint prop_id, GValue * value,
+   src = GST_BASE_SRC (object);
+ 
+   switch (prop_id) {
++    case PROP_BUZZTV_MAX_BLOCKSIZE:
++      g_value_set_uint (value,
++          g_atomic_int_get (&src->priv->buzztv_max_blocksize));
++      break;
+     case PROP_BLOCKSIZE:
+       g_value_set_uint (value, gst_base_src_get_blocksize (src));
+       break;
+@@ -3377,7 +3412,16 @@ gst_base_src_prepare_allocation (GstBaseSrc * basesrc, GstCaps * caps)
+   }
+ 
+   g_assert (bclass->decide_allocation != NULL);
+-  result = bclass->decide_allocation (basesrc, query);
++  if (g_atomic_int_get (&basesrc->priv->buzztv_max_blocksize)) {
++    while (gst_query_get_n_allocation_pools (query))
++      gst_query_remove_nth_allocation_pool (query, 0);
++    while (gst_query_get_n_allocation_params (query))
++      gst_query_remove_nth_allocation_param (query, 0);
++    /* HTTP/file staging uses bounded CPU memory, not downstream video pools. */
++    result = gst_base_src_decide_allocation_default (basesrc, query);
++  } else {
++    result = bclass->decide_allocation (basesrc, query);
++  }
+ 
+   GST_DEBUG_OBJECT (basesrc, "ALLOCATION (%d) params: %" GST_PTR_FORMAT, result,
+       query);
+diff --git a/subprojects/gstreamer/plugins/elements/gstmultiqueue.c b/subprojects/gstreamer/plugins/elements/gstmultiqueue.c
+index 1766a8e..f33aa57 100644
+--- a/subprojects/gstreamer/plugins/elements/gstmultiqueue.c
++++ b/subprojects/gstreamer/plugins/elements/gstmultiqueue.c
+@@ -167,6 +167,8 @@ struct _GstSingleQueue
+   gboolean is_segment_done;
+   gboolean is_sparse;
+   gboolean flushing;
++  gint buzztv_budget_cancelled;
++  gint buzztv_budget_generation;
+   gboolean active;
+ 
+   /* Protected by global lock */
+@@ -201,6 +203,8 @@ struct _GstMultiQueueItem
+   guint32 posid;
+ 
+   gboolean is_query;
++  GWeakRef budget_owner;
++  guint64 budget_bytes;
+ };
+ 
+ static GstSingleQueue *gst_single_queue_new (GstMultiQueue * mqueue, guint id);
+@@ -220,6 +224,7 @@ static void recheck_buffering_status (GstMultiQueue * mq);
+ static void gst_single_queue_flush_queue (GstSingleQueue * sq, gboolean full);
+ 
+ static void calculate_interleave (GstMultiQueue * mq, GstSingleQueue * sq);
++static void buzztv_apply_readahead (GstMultiQueue * mq, GstClockTime base);
+ 
+ static GstStaticPadTemplate sinktemplate = GST_STATIC_PAD_TEMPLATE ("sink_%u",
+     GST_PAD_SINK,
+@@ -288,6 +293,12 @@ enum
+   PROP_UNLINKED_CACHE_TIME,
+   PROP_MINIMUM_INTERLEAVE,
+   PROP_STATS,
++  PROP_BUZZTV_READAHEAD_TIME,
++  PROP_BUZZTV_BUFFER_MAX_BYTES,
++  PROP_BUZZTV_BUFFER_USED_BYTES,
++  PROP_BUZZTV_BUFFER_WAITERS,
++  PROP_BUZZTV_INTERLEAVE_TIMEOUT,
++  PROP_BUZZTV_PREROLL_STATE,
+   PROP_LAST
+ };
+ 
+@@ -353,6 +364,35 @@ enum
+   }                                                                      \
+ } G_STMT_END
+ 
++/* Wake admission waits before pad deactivation waits on a stream lock. The
++ * generation also cancels old pushes if FLUSH_STOP arrives before they wake. */
++static void
++buzztv_set_flushing (GstSingleQueue * sq, gboolean flushing)
++{
++  GstMultiQueue *mq;
++  g_atomic_int_set (&sq->buzztv_budget_cancelled, flushing);
++  if (flushing)
++    g_atomic_int_inc (&sq->buzztv_budget_generation);
++  gst_data_queue_set_flushing (sq->queue, flushing);
++  mq = g_weak_ref_get (&sq->mqueue);
++  if (mq) {
++    g_mutex_lock (&mq->buzztv_budget_lock);
++    g_cond_broadcast (&mq->buzztv_budget_available);
++    g_mutex_unlock (&mq->buzztv_budget_lock);
++    gst_object_unref (mq);
++  }
++}
++
++static void
++buzztv_invalidate_preroll (GstMultiQueue * mq)
++{
++  g_mutex_lock (&mq->buzztv_budget_lock);
++  mq->buzztv_preroll_generation++;
++  mq->buzztv_prerolled = FALSE;
++  g_cond_broadcast (&mq->buzztv_budget_available);
++  g_mutex_unlock (&mq->buzztv_budget_lock);
++}
++
+ struct _GstMultiQueuePad
+ {
+   GstPad parent;
+@@ -709,6 +749,36 @@ gst_multi_queue_class_init (GstMultiQueueClass * klass)
+           DEFAULT_MAX_SIZE_TIME, G_PARAM_READWRITE | GST_PARAM_MUTABLE_PLAYING |
+           G_PARAM_STATIC_STRINGS));
+ 
++  g_object_class_install_property (gobject_class, PROP_BUZZTV_READAHEAD_TIME,
++      g_param_spec_uint64 ("buzztv-readahead-time", "BuzzTV media read-ahead",
++          "Media-time floor retained across interleave and rate changes (0=native)",
++          0, G_MAXINT64, 0, G_PARAM_READWRITE | GST_PARAM_MUTABLE_PLAYING |
++          G_PARAM_STATIC_STRINGS));
++
++  g_object_class_install_property (gobject_class, PROP_BUZZTV_PREROLL_STATE,
++      g_param_spec_uint64 ("buzztv-preroll-state", "BuzzTV root preroll acknowledgement",
++          "Generation in bits1+, root-pipeline preroll completion in bit0; stale writes ignored",
++          0, G_MAXUINT64, 0, G_PARAM_READWRITE | GST_PARAM_MUTABLE_PLAYING |
++          G_PARAM_STATIC_STRINGS));
++  g_object_class_install_property (gobject_class, PROP_BUZZTV_INTERLEAVE_TIMEOUT,
++      g_param_spec_uint64 ("buzztv-interleave-timeout", "BuzzTV interleave guard",
++          "Deadline for byte-budget waits before root-pipeline preroll completes",
++          1, G_MAXINT64, 10 * GST_SECOND, G_PARAM_READWRITE |
++          GST_PARAM_MUTABLE_READY | G_PARAM_STATIC_STRINGS));
++  g_object_class_install_property (gobject_class, PROP_BUZZTV_BUFFER_MAX_BYTES,
++      g_param_spec_uint64 ("buzztv-buffer-max-bytes", "BuzzTV shared byte budget",
++          "Total compressed admission budget across all streams (set before playback; 0=native)",
++          0, G_MAXINT64, 0, G_PARAM_READWRITE | GST_PARAM_MUTABLE_READY |
++          G_PARAM_STATIC_STRINGS));
++  g_object_class_install_property (gobject_class, PROP_BUZZTV_BUFFER_USED_BYTES,
++      g_param_spec_uint64 ("buzztv-buffer-used-bytes", "BuzzTV admitted bytes",
++          "Queued and pending-push compressed bytes charged to this instance",
++          0, G_MAXUINT64, 0, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
++  g_object_class_install_property (gobject_class, PROP_BUZZTV_BUFFER_WAITERS,
++      g_param_spec_uint ("buzztv-buffer-waiters", "BuzzTV admission waiters",
++          "Pushes waiting for shared byte credits", 0, G_MAXUINT, 0,
++          G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
++
+   g_object_class_install_property (gobject_class, PROP_EXTRA_SIZE_BYTES,
+       g_param_spec_uint ("extra-size-bytes", "Extra Size (kB)",
+           "Amount of data the queues can grow if one of them is empty (bytes, 0=disable)"
+@@ -869,6 +939,9 @@ gst_multi_queue_init (GstMultiQueue * mqueue)
+   mqueue->max_size.bytes = DEFAULT_MAX_SIZE_BYTES;
+   mqueue->max_size.visible = DEFAULT_MAX_SIZE_BUFFERS;
+   mqueue->max_size.time = DEFAULT_MAX_SIZE_TIME;
++  mqueue->buzztv_base_max_time = DEFAULT_MAX_SIZE_TIME;
++  mqueue->buzztv_readahead_rate = 1.0;
++  mqueue->buzztv_interleave_timeout = 10 * GST_SECOND;
+ 
+   mqueue->extra_size.bytes = DEFAULT_EXTRA_SIZE_BYTES;
+   mqueue->extra_size.visible = DEFAULT_EXTRA_SIZE_BUFFERS;
+@@ -888,6 +961,8 @@ gst_multi_queue_init (GstMultiQueue * mqueue)
+   mqueue->high_time = GST_CLOCK_STIME_NONE;
+ 
+   g_mutex_init (&mqueue->qlock);
++  g_mutex_init (&mqueue->buzztv_budget_lock);
++  g_cond_init (&mqueue->buzztv_budget_available);
+   g_mutex_init (&mqueue->reconf_lock);
+   g_mutex_init (&mqueue->buffering_post_lock);
+ }
+@@ -903,6 +978,8 @@ gst_multi_queue_finalize (GObject * object)
+ 
+   /* free/unref instance data */
+   g_mutex_clear (&mqueue->qlock);
++  g_mutex_clear (&mqueue->buzztv_budget_lock);
++  g_cond_clear (&mqueue->buzztv_budget_available);
+   g_mutex_clear (&mqueue->reconf_lock);
+   g_mutex_clear (&mqueue->buffering_post_lock);
+ 
+@@ -974,8 +1051,8 @@ gst_multi_queue_set_property (GObject * object, guint prop_id,
+     }
+     case PROP_MAX_SIZE_TIME:
+       GST_MULTI_QUEUE_MUTEX_LOCK (mq);
+-      mq->max_size.time = g_value_get_uint64 (value);
+-      SET_CHILD_PROPERTY (mq, time);
++      mq->buzztv_base_max_time = g_value_get_uint64 (value);
++      buzztv_apply_readahead (mq, mq->buzztv_base_max_time);
+       GST_MULTI_QUEUE_MUTEX_UNLOCK (mq);
+       gst_multi_queue_post_buffering (mq);
+       break;
+@@ -1024,6 +1101,40 @@ gst_multi_queue_set_property (GObject * object, guint prop_id,
+       GST_MULTI_QUEUE_MUTEX_UNLOCK (mq);
+       gst_multi_queue_post_buffering (mq);
+       break;
++    case PROP_BUZZTV_PREROLL_STATE:
++    {
++      guint64 state = g_value_get_uint64 (value);
++      g_mutex_lock (&mq->buzztv_budget_lock);
++      if ((state >> 1) == mq->buzztv_preroll_generation) {
++        mq->buzztv_prerolled = (state & 1) != 0;
++        if (!mq->buzztv_prerolled)
++          mq->buzztv_preroll_generation++;
++        g_cond_broadcast (&mq->buzztv_budget_available);
++      }
++      g_mutex_unlock (&mq->buzztv_budget_lock);
++      break;
++    }
++    case PROP_BUZZTV_INTERLEAVE_TIMEOUT:
++      g_mutex_lock (&mq->buzztv_budget_lock);
++      mq->buzztv_interleave_timeout = g_value_get_uint64 (value);
++      g_cond_broadcast (&mq->buzztv_budget_available);
++      g_mutex_unlock (&mq->buzztv_budget_lock);
++      break;
++    case PROP_BUZZTV_BUFFER_MAX_BYTES:
++      g_mutex_lock (&mq->buzztv_budget_lock);
++      mq->buzztv_budget_limit = g_value_get_uint64 (value);
++      g_atomic_int_set (&mq->buzztv_budget_enabled, mq->buzztv_budget_limit != 0);
++      g_cond_broadcast (&mq->buzztv_budget_available);
++      g_mutex_unlock (&mq->buzztv_budget_lock);
++      break;
++    case PROP_BUZZTV_READAHEAD_TIME:
++      GST_MULTI_QUEUE_MUTEX_LOCK (mq);
++      mq->buzztv_readahead_time = g_value_get_uint64 (value);
++      buzztv_apply_readahead (mq, mq->use_interleave && mq->interleave ?
++          mq->interleave : mq->buzztv_base_max_time);
++      GST_MULTI_QUEUE_MUTEX_UNLOCK (mq);
++      gst_multi_queue_post_buffering (mq);
++      break;
+     case PROP_MINIMUM_INTERLEAVE:
+       GST_MULTI_QUEUE_MUTEX_LOCK (mq);
+       mq->min_interleave_time = g_value_get_uint64 (value);
+@@ -1102,6 +1213,31 @@ gst_multi_queue_get_property (GObject * object, guint prop_id,
+     case PROP_MAX_SIZE_TIME:
+       g_value_set_uint64 (value, mq->max_size.time);
+       break;
++    case PROP_BUZZTV_PREROLL_STATE:
++      g_mutex_lock (&mq->buzztv_budget_lock);
++      g_value_set_uint64 (value, ((guint64) mq->buzztv_preroll_generation << 1) |
++          (mq->buzztv_prerolled ? 1 : 0));
++      g_mutex_unlock (&mq->buzztv_budget_lock);
++      break;
++    case PROP_BUZZTV_INTERLEAVE_TIMEOUT:
++      g_mutex_lock (&mq->buzztv_budget_lock);
++      g_value_set_uint64 (value, mq->buzztv_interleave_timeout);
++      g_mutex_unlock (&mq->buzztv_budget_lock);
++      break;
++    case PROP_BUZZTV_READAHEAD_TIME:
++      g_value_set_uint64 (value, mq->buzztv_readahead_time);
++      break;
++    case PROP_BUZZTV_BUFFER_MAX_BYTES:
++    case PROP_BUZZTV_BUFFER_USED_BYTES:
++    case PROP_BUZZTV_BUFFER_WAITERS:
++      g_mutex_lock (&mq->buzztv_budget_lock);
++      if (prop_id == PROP_BUZZTV_BUFFER_WAITERS)
++        g_value_set_uint (value, mq->buzztv_budget_waiters);
++      else
++        g_value_set_uint64 (value, prop_id == PROP_BUZZTV_BUFFER_MAX_BYTES ?
++            mq->buzztv_budget_limit : mq->buzztv_budget_used);
++      g_mutex_unlock (&mq->buzztv_budget_lock);
++      break;
+     case PROP_USE_BUFFERING:
+       g_value_set_boolean (value, mq->use_buffering);
+       break;
+@@ -1258,7 +1394,7 @@ gst_multi_queue_release_pad (GstElement * element, GstPad * pad)
+   GST_MULTI_QUEUE_MUTEX_UNLOCK (mqueue);
+ 
+   /* delete SingleQueue */
+-  gst_data_queue_set_flushing (sq->queue, TRUE);
++  buzztv_set_flushing (sq, TRUE);
+ 
+   gst_pad_set_active (srcpad, FALSE);
+   gst_pad_set_active (sinkpad, FALSE);
+@@ -1280,6 +1416,7 @@ gst_multi_queue_change_state (GstElement * element, GstStateChange transition)
+   switch (transition) {
+     case GST_STATE_CHANGE_READY_TO_PAUSED:{
+       GList *tmp;
++      buzztv_invalidate_preroll (mqueue);
+ 
+       /* Set all pads to non-flushing */
+       GST_MULTI_QUEUE_MUTEX_LOCK (mqueue);
+@@ -1299,18 +1436,24 @@ gst_multi_queue_change_state (GstElement * element, GstStateChange transition)
+     }
+     case GST_STATE_CHANGE_PAUSED_TO_READY:{
+       GList *tmp;
++      buzztv_invalidate_preroll (mqueue);
+ 
+       /* Un-wait all waiting pads */
+       GST_MULTI_QUEUE_MUTEX_LOCK (mqueue);
+       for (tmp = mqueue->queues; tmp; tmp = g_list_next (tmp)) {
+         sq = (GstSingleQueue *) tmp->data;
+         sq->flushing = TRUE;
++        g_atomic_int_set (&sq->buzztv_budget_cancelled, TRUE);
++        g_atomic_int_inc (&sq->buzztv_budget_generation);
+         g_cond_signal (&sq->turn);
+ 
+         sq->last_query = FALSE;
+         g_cond_signal (&sq->query_handled);
+       }
+       mqueue->interleave_incomplete = FALSE;
++      g_mutex_lock (&mqueue->buzztv_budget_lock);
++      g_cond_broadcast (&mqueue->buzztv_budget_available);
++      g_mutex_unlock (&mqueue->buzztv_budget_lock);
+       GST_MULTI_QUEUE_MUTEX_UNLOCK (mqueue);
+       break;
+     }
+@@ -1384,7 +1527,7 @@ gst_single_queue_flush (GstMultiQueue * mq, GstSingleQueue * sq, gboolean flush,
+   if (flush) {
+     GST_MULTI_QUEUE_MUTEX_LOCK (mq);
+     sq->srcresult = GST_FLOW_FLUSHING;
+-    gst_data_queue_set_flushing (sq->queue, TRUE);
++    buzztv_set_flushing (sq, TRUE);
+ 
+     sq->flushing = TRUE;
+ 
+@@ -1417,7 +1560,7 @@ gst_single_queue_flush (GstMultiQueue * mq, GstSingleQueue * sq, gboolean flush,
+     sq->last_time = GST_CLOCK_STIME_NONE;
+     sq->cached_sinktime = GST_CLOCK_STIME_NONE;
+     sq->group_high_time = GST_CLOCK_STIME_NONE;
+-    gst_data_queue_set_flushing (sq->queue, FALSE);
++    buzztv_set_flushing (sq, FALSE);
+ 
+     /* We will become active again on the next buffer/gap */
+     sq->active = FALSE;
+@@ -1466,6 +1609,16 @@ get_buffering_level (GstMultiQueue * mq, GstSingleQueue * sq)
+     }
+   }
+ 
++  if (g_atomic_int_get (&mq->buzztv_budget_enabled)) {
++    g_mutex_lock (&mq->buzztv_budget_lock);
++    if (mq->buzztv_budget_limit) {
++      guint64 level = gst_util_uint64_scale (mq->buzztv_budget_used,
++          MAX_BUFFERING_LEVEL, mq->buzztv_budget_limit);
++      buffering_level = MAX (buffering_level,
++          (gint) MIN (level, MAX_BUFFERING_LEVEL));
++    }
++    g_mutex_unlock (&mq->buzztv_budget_lock);
++  }
+   return buffering_level;
+ }
+ 
+@@ -1581,6 +1734,25 @@ recheck_buffering_status (GstMultiQueue * mq)
+   gst_multi_queue_post_buffering (mq);
+ }
+ 
++/* Called with qlock held. Queue levels are running time; the setting is media
++ * time, so preserve the same packet horizon through a playback-rate change. */
++static void
++buzztv_apply_readahead (GstMultiQueue * mq, GstClockTime base)
++{
++  GstClockTime requested = 0;
++  if (mq->buzztv_readahead_time) {
++    GstSegment segment;
++    gst_segment_init (&segment, GST_FORMAT_TIME);
++    segment.rate = mq->buzztv_readahead_rate;
++    requested = gst_segment_to_running_time (&segment, GST_FORMAT_TIME,
++        mq->buzztv_readahead_time);
++    if (!GST_CLOCK_TIME_IS_VALID (requested))
++      requested = GST_CLOCK_TIME_NONE - 1;
++  }
++  mq->max_size.time = MAX (base, requested);
++  SET_CHILD_PROPERTY (mq, time);
++}
++
+ static void
+ calculate_interleave (GstMultiQueue * mq, GstSingleQueue * sq)
+ {
+@@ -1676,8 +1848,7 @@ calculate_interleave (GstMultiQueue * mq, GstSingleQueue * sq)
+       mq->interleave = interleave;
+       mq->last_interleave_update = high;
+       /* Update max-size time */
+-      mq->max_size.time = mq->interleave;
+-      SET_CHILD_PROPERTY (mq, time);
++      buzztv_apply_readahead (mq, mq->interleave);
+     }
+   }
+ 
+@@ -1821,6 +1992,12 @@ apply_segment (GstMultiQueue * mq, GstSingleQueue * sq, GstEvent * event,
+     sq->src_tainted = FALSE;
+   }
+ 
++  if (is_sink && mq->buzztv_readahead_time) {
++    mq->buzztv_readahead_rate = ABS (segment->rate);
++    buzztv_apply_readahead (mq, mq->use_interleave && mq->interleave ?
++        mq->interleave : mq->buzztv_base_max_time);
++  }
++
+   GST_DEBUG_ID (sq->debug_id,
+       "configured SEGMENT %" GST_SEGMENT_FORMAT, segment);
+ 
+@@ -2113,6 +2290,18 @@ gst_multi_queue_item_steal_object (GstMultiQueueItem * item)
+ static void
+ gst_multi_queue_item_destroy (GstMultiQueueItem * item)
+ {
++  if (item->budget_bytes) {
++    GstMultiQueue *mq = g_weak_ref_get (&item->budget_owner);
++    if (mq) {
++      g_mutex_lock (&mq->buzztv_budget_lock);
++      g_assert (mq->buzztv_budget_used >= item->budget_bytes);
++      mq->buzztv_budget_used -= item->budget_bytes;
++      g_cond_broadcast (&mq->buzztv_budget_available);
++      g_mutex_unlock (&mq->buzztv_budget_lock);
++      gst_object_unref (mq);
++    }
++    g_weak_ref_clear (&item->budget_owner);
++  }
+   if (!item->is_query && item->object)
+     gst_mini_object_unref (item->object);
+   g_free (item);
+@@ -2129,6 +2318,7 @@ gst_multi_queue_buffer_item_new (GstMiniObject * object, guint32 curid)
+   item->destroy = (GDestroyNotify) gst_multi_queue_item_destroy;
+   item->posid = curid;
+   item->is_query = GST_IS_QUERY (object);
++  item->budget_bytes = 0;
+ 
+   item->size = gst_buffer_get_size (GST_BUFFER_CAST (object));
+   item->duration = GST_BUFFER_DURATION (object);
+@@ -2148,6 +2338,7 @@ gst_multi_queue_mo_item_new (GstMiniObject * object, guint32 curid)
+   item->destroy = (GDestroyNotify) gst_multi_queue_item_destroy;
+   item->posid = curid;
+   item->is_query = GST_IS_QUERY (object);
++  item->budget_bytes = 0;
+ 
+   item->size = 0;
+   item->duration = 0;
+@@ -2466,7 +2657,7 @@ out_flushing:
+      * or EOS, i.e. a real failure */
+     gst_single_queue_flush_queue (sq, FALSE);
+     single_queue_underrun_cb (sq->queue, sq);
+-    gst_data_queue_set_flushing (sq->queue, TRUE);
++    buzztv_set_flushing (sq, TRUE);
+     gst_pad_pause_task (srcpad);
+     GST_LOG_ID (sq->debug_id,
+         "task paused, reason:%s", gst_flow_get_name (sq->srcresult));
+@@ -2481,6 +2672,87 @@ out_flushing:
+  * _ we don't have leak behaviours,
+  * _ we push with a unique id (curid)
+  */
++/* Admission happens outside every GstDataQueue lock. Items retain only a weak
++ * owner, avoiding a parent -> item -> parent reference cycle. One packet larger
++ * than the budget is an explicit error, never an unbounded allocation allowance. */
++static GstFlowReturn
++buzztv_reserve_bytes (GstMultiQueue * mq, GstSingleQueue * sq,
++    GstMultiQueueItem * item, guint64 size)
++{
++  gint generation = g_atomic_int_get (&sq->buzztv_budget_generation);
++  gboolean waiting = FALSE;
++  gboolean interleave_stalled = FALSE;
++  gint64 preroll_wait_started = 0;
++  GstFlowReturn result = GST_FLOW_OK;
++
++  if (size == 0 || !g_atomic_int_get (&mq->buzztv_budget_enabled))
++    return GST_FLOW_OK;
++  g_mutex_lock (&mq->buzztv_budget_lock);
++  for (;;) {
++    if (g_atomic_int_get (&sq->buzztv_budget_cancelled) ||
++        generation != g_atomic_int_get (&sq->buzztv_budget_generation)) {
++      result = GST_FLOW_FLUSHING;
++      break;
++    }
++    if (!mq->buzztv_budget_limit)
++      break;
++    if (size > mq->buzztv_budget_limit) {
++      result = GST_FLOW_ERROR;
++      break;
++    }
++    if (mq->buzztv_budget_used <= mq->buzztv_budget_limit &&
++        size <= mq->buzztv_budget_limit - mq->buzztv_budget_used) {
++      mq->buzztv_budget_used += size;
++      item->budget_bytes = size;
++      g_weak_ref_init (&item->budget_owner, G_OBJECT (mq));
++      break;
++    }
++    if (!waiting) {
++      waiting = TRUE;
++      mq->buzztv_budget_waiters++;
++      /* Do not wait for an impossible time watermark: the byte ceiling is a
++       * shorter, valid refill. qlock must never nest inside budget_lock. */
++      g_mutex_unlock (&mq->buzztv_budget_lock);
++      GST_MULTI_QUEUE_MUTEX_LOCK (mq);
++      if (mq->use_buffering) {
++        mq->buffering = FALSE;
++        SET_PERCENT (mq, 100);
++      }
++      GST_MULTI_QUEUE_MUTEX_UNLOCK (mq);
++      gst_multi_queue_post_buffering (mq);
++      g_mutex_lock (&mq->buzztv_budget_lock);
++      continue;
++    }
++    if (!mq->buzztv_prerolled) {
++      gint64 now = g_get_monotonic_time ();
++      guint64 timeout_us = MAX ((guint64) 1,
++          mq->buzztv_interleave_timeout / GST_USECOND);
++      if (!preroll_wait_started)
++        preroll_wait_started = now;
++      if ((guint64) (now - preroll_wait_started) >= timeout_us) {
++        interleave_stalled = TRUE;
++        result = GST_FLOW_ERROR;
++        break;
++      }
++      g_cond_wait_until (&mq->buzztv_budget_available, &mq->buzztv_budget_lock,
++          preroll_wait_started + (gint64) timeout_us);
++    } else {
++      preroll_wait_started = 0;
++      g_cond_wait (&mq->buzztv_budget_available, &mq->buzztv_budget_lock);
++    }
++  }
++  if (waiting)
++    mq->buzztv_budget_waiters--;
++  g_mutex_unlock (&mq->buzztv_budget_lock);
++  if (result == GST_FLOW_ERROR)
++    GST_ELEMENT_ERROR (mq, RESOURCE, NO_SPACE_LEFT,
++        ("%s", interleave_stalled ?
++            "Compressed buffer byte budget cannot preroll this stream interleave" :
++            "Compressed packet exceeds the non-live buffer byte budget"),
++        ("Packet contains %" G_GUINT64_FORMAT " bytes", size));
++  return result;
++}
++
+ static GstFlowReturn
+ gst_multi_queue_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
+ {
+@@ -2515,6 +2787,15 @@ gst_multi_queue_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
+       GST_TIME_ARGS (GST_BUFFER_DTS (buffer)), GST_TIME_ARGS (duration));
+ 
+   item = gst_multi_queue_buffer_item_new (GST_MINI_OBJECT_CAST (buffer), curid);
++  {
++    GstFlowReturn admitted = buzztv_reserve_bytes (mq, sq, item,
++        gst_buffer_get_size (buffer));
++    if (admitted != GST_FLOW_OK) {
++      gst_multi_queue_item_destroy (item);
++      gst_object_unref (mq);
++      return admitted;
++    }
++  }
+ 
+   /* Update interleave before pushing data into queue */
+   if (mq->use_interleave) {
+@@ -2590,12 +2871,12 @@ gst_multi_queue_sink_activate_mode (GstPad * pad, GstObject * parent,
+         /* All pads start off linked until they push one buffer */
+         sq->srcresult = GST_FLOW_OK;
+         sq->pushed = FALSE;
+-        gst_data_queue_set_flushing (sq->queue, FALSE);
++        buzztv_set_flushing (sq, FALSE);
+       } else {
+         sq->srcresult = GST_FLOW_FLUSHING;
+         sq->last_query = FALSE;
+         g_cond_signal (&sq->query_handled);
+-        gst_data_queue_set_flushing (sq->queue, TRUE);
++        buzztv_set_flushing (sq, TRUE);
+ 
+         /* Wait until streaming thread has finished */
+         if (mq)
+@@ -2685,6 +2966,7 @@ gst_multi_queue_sink_event (GstPad * pad, GstObject * parent, GstEvent * event)
+ 
+       res = gst_pad_push_event (srcpad, event);
+ 
++      buzztv_invalidate_preroll (mq);
+       gst_single_queue_flush (mq, sq, TRUE, FALSE);
+       gst_single_queue_pause (mq, sq);
+       goto done;
+@@ -2694,6 +2976,7 @@ gst_multi_queue_sink_event (GstPad * pad, GstObject * parent, GstEvent * event)
+ 
+       res = gst_pad_push_event (srcpad, event);
+ 
++      buzztv_invalidate_preroll (mq);
+       gst_single_queue_flush (mq, sq, FALSE, FALSE);
+       gst_single_queue_start (mq, sq);
+       goto done;
+@@ -3448,7 +3731,7 @@ gst_single_queue_flush_queue (GstSingleQueue * sq, gboolean full)
+ 
+   gst_data_queue_flush (sq->queue);
+   if (was_flushing)
+-    gst_data_queue_set_flushing (sq->queue, TRUE);
++    buzztv_set_flushing (sq, TRUE);
+ 
+   if (mq) {
+     GST_MULTI_QUEUE_MUTEX_LOCK (mq);
+diff --git a/subprojects/gstreamer/plugins/elements/gstmultiqueue.h b/subprojects/gstreamer/plugins/elements/gstmultiqueue.h
+index 53ceacb..33df11f 100644
+--- a/subprojects/gstreamer/plugins/elements/gstmultiqueue.h
++++ b/subprojects/gstreamer/plugins/elements/gstmultiqueue.h
+@@ -57,6 +57,23 @@ struct _GstMultiQueue {
+   gboolean use_interleave;
+   GstClockTime min_interleave_time;
+ 
++  /* Private per-instance media-time read-ahead, independent of interleave. */
++  GstClockTime buzztv_readahead_time;
++  GstClockTime buzztv_base_max_time;
++  gdouble buzztv_readahead_rate;
++  GstClockTime buzztv_interleave_timeout;
++
++  /* Admission credits shared by all compressed streams. Never take qlock
++   * while holding this lock; data-queue item destruction also returns credits. */
++  GMutex buzztv_budget_lock;
++  GCond buzztv_budget_available;
++  gint buzztv_budget_enabled;
++  guint64 buzztv_budget_limit;
++  guint64 buzztv_budget_used;
++  guint buzztv_budget_waiters;
++  guint32 buzztv_preroll_generation;
++  gboolean buzztv_prerolled;
++
+   /* number of queues */
+   guint	nbqueues;
+ 
+diff --git a/subprojects/gstreamer/tests/check/elements/multiqueue.c b/subprojects/gstreamer/tests/check/elements/multiqueue.c
+index 90e3af1..a38787a 100644
+--- a/subprojects/gstreamer/tests/check/elements/multiqueue.c
++++ b/subprojects/gstreamer/tests/check/elements/multiqueue.c
+@@ -1735,6 +1735,409 @@ GST_START_TEST (test_time_level_before_output)
+ 
+ GST_END_TEST;
+ 
++/* Private BuzzTV media-time floor must survive automatic interleave changes. */
++GST_START_TEST (test_buzztv_readahead_survives_interleave_and_rate)
++{
++  const gdouble rates[] = { 1.0, 2.0, 0.5 };
++  guint i;
++
++  for (i = 0; i < G_N_ELEMENTS (rates); i++) {
++    GstElement *mq = gst_element_factory_make ("multiqueue", NULL);
++    GstElement *other = gst_element_factory_make ("multiqueue", NULL);
++    GstPad *sink, *src;
++    GstCaps *caps;
++    GstSegment segment;
++    GstBuffer *buffer;
++    guint64 requested, actual;
++    guint64 expected = (guint64) (8 * GST_SECOND / rates[i]);
++
++    fail_unless (g_object_class_find_property (G_OBJECT_GET_CLASS (mq),
++            "buzztv-readahead-time") != NULL);
++    g_object_set (mq, "buzztv-readahead-time", 8 * GST_SECOND,
++        "use-interleave", TRUE, "max-size-buffers", 0,
++        "max-size-bytes", 0, NULL);
++    sink = gst_element_request_pad_simple (mq, "sink_%u");
++    src = gst_element_get_static_pad (mq, "src_0");
++    gst_pad_add_probe (src, GST_PAD_PROBE_TYPE_BLOCK_DOWNSTREAM,
++        NULL, NULL, NULL);
++    fail_unless_equals_int (gst_element_set_state (mq, GST_STATE_PLAYING),
++        GST_STATE_CHANGE_SUCCESS);
++    gst_pad_send_event (sink, gst_event_new_stream_start ("buzztv-time"));
++    caps = gst_caps_new_empty_simple ("video/x-test");
++    gst_pad_send_event (sink, gst_event_new_caps (caps));
++    gst_caps_unref (caps);
++    gst_segment_init (&segment, GST_FORMAT_TIME);
++    segment.rate = rates[i];
++    gst_pad_send_event (sink, gst_event_new_segment (&segment));
++    buffer = gst_buffer_new_allocate (NULL, 4, NULL);
++    GST_BUFFER_PTS (buffer) = 0;
++    GST_BUFFER_DURATION (buffer) = GST_SECOND;
++    fail_unless_equals_int (gst_pad_chain (sink, buffer), GST_FLOW_OK);
++    g_object_get (mq, "max-size-time", &actual, NULL);
++    fail_unless_equals_uint64 (actual, expected);
++
++    /* decodebin3 updates this when decoder latency changes. */
++    g_object_set (mq, "min-interleave-time", 100 * GST_MSECOND, NULL);
++    g_object_get (mq, "max-size-time", &actual, NULL);
++    fail_unless_equals_uint64 (actual, expected);
++    g_object_set (mq, "min-interleave-time", 20 * GST_SECOND, NULL);
++    g_object_get (mq, "max-size-time", &actual, NULL);
++    fail_unless_equals_uint64 (actual, 20 * GST_SECOND);
++    g_object_set (mq, "min-interleave-time", 100 * GST_MSECOND, NULL);
++    g_object_get (mq, "max-size-time", &actual, NULL);
++    fail_unless_equals_uint64 (actual, expected);
++
++    g_object_get (other, "buzztv-readahead-time", &requested, NULL);
++    fail_unless_equals_uint64 (requested, 0);
++    g_object_set (mq, "buzztv-readahead-time", (guint64) 0, NULL);
++    g_object_get (mq, "max-size-time", &actual, NULL);
++    fail_unless_equals_uint64 (actual, 100 * GST_MSECOND);
++    gst_element_set_state (mq, GST_STATE_NULL);
++    gst_element_release_request_pad (mq, sink);
++    gst_object_unref (sink);
++    gst_object_unref (src);
++    gst_object_unref (mq);
++    gst_object_unref (other);
++  }
++}
++GST_END_TEST;
++
++typedef struct {
++  GstPad *pad;
++  GstFlowReturn result;
++} BuzzTVBudgetPush;
++
++static gpointer
++buzztv_budget_push (gpointer data)
++{
++  BuzzTVBudgetPush *push = data;
++  GstBuffer *buffer = gst_buffer_new_allocate (NULL, 64, NULL);
++  GST_BUFFER_PTS (buffer) = GST_SECOND;
++  GST_BUFFER_DURATION (buffer) = GST_SECOND;
++  push->result = gst_pad_chain (push->pad, buffer);
++  return NULL;
++}
++
++GST_START_TEST (test_buzztv_shared_budget_drain_flush_and_remove)
++{
++  guint mode;
++  for (mode = 0; mode < 4; mode++) {
++    GstElement *pipe = gst_pipeline_new (NULL);
++    GstElement *mq = gst_element_factory_make ("multiqueue", NULL);
++    GstPad *sink[2], *src[2];
++    gulong block[2];
++    guint i, waiters = 0;
++    guint64 used, preroll;
++    gint64 deadline;
++    GThread *thread;
++    BuzzTVBudgetPush push;
++
++    fail_unless (g_object_class_find_property (G_OBJECT_GET_CLASS (mq),
++            "buzztv-buffer-max-bytes") != NULL);
++    g_object_set (mq, "buzztv-buffer-max-bytes", (guint64) 128,
++        "max-size-time", (guint64) 0, "max-size-buffers", 0,
++        "max-size-bytes", 0,
++        "buzztv-interleave-timeout", 20 * GST_MSECOND, NULL);
++    gst_bin_add (GST_BIN (pipe), mq);
++    for (i = 0; i < 2; i++) {
++      GstElement *output = gst_element_factory_make ("fakesink", NULL);
++      GstPad *output_sink;
++      gchar *name = g_strdup_printf ("src_%u", i);
++      g_object_set (output, "sync", FALSE, "async", FALSE, NULL);
++      gst_bin_add (GST_BIN (pipe), output);
++      sink[i] = gst_element_request_pad_simple (mq, "sink_%u");
++      src[i] = gst_element_get_static_pad (mq, name);
++      g_free (name);
++      output_sink = gst_element_get_static_pad (output, "sink");
++      fail_unless_equals_int (gst_pad_link (src[i], output_sink), GST_PAD_LINK_OK);
++      gst_object_unref (output_sink);
++      block[i] = gst_pad_add_probe (src[i], GST_PAD_PROBE_TYPE_BLOCK_DOWNSTREAM,
++          NULL, NULL, NULL);
++    }
++    fail_unless_equals_int (gst_element_set_state (pipe, GST_STATE_PLAYING),
++        GST_STATE_CHANGE_SUCCESS);
++    g_object_get (mq, "buzztv-preroll-state", &preroll, NULL);
++    g_object_set (mq, "buzztv-preroll-state", preroll | 1, NULL);
++    for (i = 0; i < 2; i++) {
++      GstCaps *caps = gst_caps_new_empty_simple ("video/x-test");
++      GstSegment segment;
++      GstBuffer *buffer = gst_buffer_new_allocate (NULL, 64, NULL);
++      gchar *id = g_strdup_printf ("budget-%u", i);
++      gst_pad_send_event (sink[i], gst_event_new_stream_start (id));
++      g_free (id);
++      gst_pad_send_event (sink[i], gst_event_new_caps (caps));
++      gst_caps_unref (caps);
++      gst_segment_init (&segment, GST_FORMAT_TIME);
++      gst_pad_send_event (sink[i], gst_event_new_segment (&segment));
++      GST_BUFFER_PTS (buffer) = 0;
++      GST_BUFFER_DURATION (buffer) = GST_SECOND;
++      fail_unless_equals_int (gst_pad_chain (sink[i], buffer), GST_FLOW_OK);
++    }
++    g_object_get (mq, "buzztv-buffer-used-bytes", &used, NULL);
++    fail_unless_equals_uint64 (used, 128);
++    push.pad = sink[0];
++    push.result = GST_FLOW_CUSTOM_SUCCESS;
++    thread = g_thread_new ("buzztv-budget-push", buzztv_budget_push, &push);
++    deadline = g_get_monotonic_time () + G_TIME_SPAN_SECOND;
++    while (waiters == 0 && g_get_monotonic_time () < deadline) {
++      g_object_get (mq, "buzztv-buffer-waiters", &waiters, NULL);
++      g_usleep (1000);
++    }
++    fail_unless_equals_int (waiters, 1);
++    if (mode == 2)
++      gst_pad_send_event (sink[1], gst_event_new_eos ());
++    if (mode == 3)
++      gst_pad_send_event (sink[1],
++          gst_event_new_segment_done (GST_FORMAT_TIME, GST_SECOND));
++    /* A completed paused/playing root may hold its full cache indefinitely,
++     * including when a peer stream has finished. The short guard is startup only. */
++    g_usleep (100 * 1000);
++    {
++      GstMessage *error = gst_bus_pop_filtered (GST_ELEMENT_BUS (pipe),
++          GST_MESSAGE_ERROR);
++      fail_unless (error == NULL);
++    }
++    g_object_get (mq, "buzztv-buffer-waiters", &waiters, NULL);
++    fail_unless_equals_int (waiters, 1);
++    g_object_get (mq, "buzztv-buffer-used-bytes", &used, NULL);
++    fail_unless_equals_uint64 (used, 128);
++    if (mode == 0) {
++      gst_pad_remove_probe (src[0], block[0]);
++      block[0] = 0;
++    } else if (mode == 1) {
++      gst_pad_send_event (sink[0], gst_event_new_flush_start ());
++    } else if (mode == 2) {
++      gst_element_release_request_pad (mq, sink[0]);
++    } else {
++      gst_element_set_state (pipe, GST_STATE_NULL);
++    }
++    g_thread_join (thread);
++    fail_unless_equals_int (push.result,
++        mode == 0 ? GST_FLOW_OK : GST_FLOW_FLUSHING);
++    if (mode == 1)
++      gst_pad_send_event (sink[0], gst_event_new_flush_stop (TRUE));
++    for (i = 0; i < 2; i++)
++      if (block[i])
++        gst_pad_remove_probe (src[i], block[i]);
++    gst_element_set_state (pipe, GST_STATE_NULL);
++    g_object_get (mq, "buzztv-buffer-used-bytes", &used, NULL);
++    fail_unless_equals_uint64 (used, 0);
++    for (i = 0; i < 2; i++) {
++      if (mode != 2 || i != 0)
++        gst_element_release_request_pad (mq, sink[i]);
++      gst_object_unref (sink[i]);
++      gst_object_unref (src[i]);
++    }
++    gst_object_unref (pipe);
++  }
++}
++GST_END_TEST;
++
++GST_START_TEST (test_buzztv_oversized_packet_fails_with_bounded_budget)
++{
++  GstElement *pipe = gst_pipeline_new (NULL);
++  GstElement *mq = gst_element_factory_make ("multiqueue", NULL);
++  GstPad *sink, *src;
++  GstCaps *caps = gst_caps_new_empty_simple ("video/x-test");
++  GstSegment segment;
++  GstBuffer *buffer = gst_buffer_new_allocate (NULL, 129, NULL);
++  GstMessage *message;
++  GError *error = NULL;
++  guint64 used;
++
++  gst_bin_add (GST_BIN (pipe), mq);
++  g_object_set (mq, "buzztv-buffer-max-bytes", (guint64) 128, NULL);
++  sink = gst_element_request_pad_simple (mq, "sink_%u");
++  src = gst_element_get_static_pad (mq, "src_0");
++  gst_pad_add_probe (src, GST_PAD_PROBE_TYPE_BLOCK_DOWNSTREAM,
++      NULL, NULL, NULL);
++  gst_element_set_state (pipe, GST_STATE_PLAYING);
++  gst_pad_send_event (sink, gst_event_new_stream_start ("oversized"));
++  gst_pad_send_event (sink, gst_event_new_caps (caps));
++  gst_caps_unref (caps);
++  gst_segment_init (&segment, GST_FORMAT_TIME);
++  gst_pad_send_event (sink, gst_event_new_segment (&segment));
++  GST_BUFFER_PTS (buffer) = 0;
++  fail_unless_equals_int (gst_pad_chain (sink, buffer), GST_FLOW_ERROR);
++  message = gst_bus_timed_pop_filtered (GST_ELEMENT_BUS (pipe), GST_SECOND,
++      GST_MESSAGE_ERROR);
++  fail_unless (message != NULL);
++  gst_message_parse_error (message, &error, NULL);
++  fail_unless (g_error_matches (error, GST_RESOURCE_ERROR,
++          GST_RESOURCE_ERROR_NO_SPACE_LEFT));
++  g_clear_error (&error);
++  gst_message_unref (message);
++  g_object_get (mq, "buzztv-buffer-used-bytes", &used, NULL);
++  fail_unless_equals_uint64 (used, 0);
++  gst_element_set_state (pipe, GST_STATE_NULL);
++  gst_element_release_request_pad (mq, sink);
++  gst_object_unref (sink);
++  gst_object_unref (src);
++  gst_object_unref (pipe);
++}
++GST_END_TEST;
++
++typedef struct {
++  GstPad *sink[2];
++  GstFlowReturn result;
++  gboolean header_only;
++} BuzzTVInterleavePush;
++
++static gpointer
++buzztv_unbalanced_push (gpointer data)
++{
++  BuzzTVInterleavePush *push = data;
++  guint i;
++  for (i = 0; i < 2; i++) {
++    GstCaps *caps = gst_caps_new_empty_simple (i ? "audio/x-test" : "video/x-test");
++    GstSegment segment;
++    gchar *id = g_strdup_printf ("unbalanced-%u", i);
++    gst_pad_send_event (push->sink[i], gst_event_new_stream_start (id));
++    g_free (id);
++    gst_pad_send_event (push->sink[i], gst_event_new_caps (caps));
++    gst_caps_unref (caps);
++    gst_segment_init (&segment, GST_FORMAT_TIME);
++    gst_pad_send_event (push->sink[i], gst_event_new_segment (&segment));
++  }
++  if (push->header_only) {
++    GstBuffer *header = gst_buffer_new_allocate (NULL, 64, NULL);
++    GST_BUFFER_FLAG_SET (header, GST_BUFFER_FLAG_HEADER);
++    push->result = gst_pad_chain (push->sink[1], header);
++    if (push->result != GST_FLOW_OK)
++      return NULL;
++  }
++  /* The first audio packet is after more leading video than the budget holds. */
++  for (i = 0; i < 4; i++) {
++    GstBuffer *buffer = gst_buffer_new_allocate (NULL, 64, NULL);
++    GST_BUFFER_PTS (buffer) = i * GST_SECOND;
++    GST_BUFFER_DURATION (buffer) = GST_SECOND;
++    push->result = gst_pad_chain (push->sink[0], buffer);
++    if (push->result != GST_FLOW_OK)
++      return NULL;
++  }
++  return NULL;
++}
++
++static GstPadProbeReturn
++buzztv_drop_codec_header (GstPad * pad, GstPadProbeInfo * info, gpointer data)
++{
++  GstBuffer *buffer = gst_pad_probe_info_get_buffer (info);
++  return GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_HEADER) ?
++      GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
++}
++
++/* A late unselected pad is not a root-pipeline flush. A real flushing seek
++ * must invalidate any acknowledgement sampled before the seek. */
++GST_START_TEST (test_buzztv_preroll_ack_tracks_flush_not_pad_lifecycle)
++{
++  GstElement *mq = gst_element_factory_make ("multiqueue", NULL);
++  GstPad *sink, *late;
++  guint64 generation, current, stale;
++
++  sink = gst_element_request_pad_simple (mq, "sink_%u");
++  fail_unless_equals_int (gst_element_set_state (mq, GST_STATE_PAUSED),
++      GST_STATE_CHANGE_SUCCESS);
++  g_object_get (mq, "buzztv-preroll-state", &generation, NULL);
++  fail_if (generation & 1);
++  g_object_set (mq, "buzztv-preroll-state", generation | 1, NULL);
++  late = gst_element_request_pad_simple (mq, "sink_%u");
++  g_object_get (mq, "buzztv-preroll-state", &current, NULL);
++  fail_unless_equals_uint64 (current, generation | 1);
++  gst_element_release_request_pad (mq, late);
++  gst_object_unref (late);
++  g_object_get (mq, "buzztv-preroll-state", &current, NULL);
++  fail_unless_equals_uint64 (current, generation | 1);
++
++  stale = current;
++  gst_pad_send_event (sink, gst_event_new_flush_start ());
++  gst_pad_send_event (sink, gst_event_new_flush_stop (TRUE));
++  g_object_get (mq, "buzztv-preroll-state", &current, NULL);
++  fail_if (current & 1);
++  fail_unless (current > stale);
++  g_object_set (mq, "buzztv-preroll-state", stale, NULL);
++  g_object_get (mq, "buzztv-preroll-state", &generation, NULL);
++  fail_unless_equals_uint64 (generation, current);
++  g_object_set (mq, "buzztv-preroll-state", current | 1, NULL);
++  g_object_get (mq, "buzztv-preroll-state", &generation, NULL);
++  fail_unless_equals_uint64 (generation, current | 1);
++  /* A bus-owner observation of an incomplete root also retires stale acks. */
++  g_object_set (mq, "buzztv-preroll-state", current, NULL);
++  g_object_set (mq, "buzztv-preroll-state", current | 1, NULL);
++  g_object_get (mq, "buzztv-preroll-state", &generation, NULL);
++  fail_if (generation & 1);
++  fail_unless (generation > current);
++  gst_element_set_state (mq, GST_STATE_READY);
++  g_object_get (mq, "buzztv-preroll-state", &current, NULL);
++  fail_if (current & 1);
++  fail_unless (current > generation);
++  gst_element_set_state (mq, GST_STATE_NULL);
++  gst_element_release_request_pad (mq, sink);
++  gst_object_unref (sink);
++  gst_object_unref (mq);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_buzztv_unbalanced_preroll_fails_without_exceeding_budget)
++{
++  guint header;
++  for (header = 0; header < 2; header++) {
++    GstElement *pipe = gst_pipeline_new (NULL);
++    GstElement *mq = gst_element_factory_make ("multiqueue", NULL);
++    GstMessage *message;
++    GThread *thread;
++    BuzzTVInterleavePush push;
++    guint i;
++    guint64 used;
++
++    gst_bin_add (GST_BIN (pipe), mq);
++    g_object_set (mq, "buzztv-buffer-max-bytes", (guint64) 128,
++        "use-buffering", TRUE, "max-size-time", (guint64) 0,
++        "max-size-bytes", 0, "max-size-buffers", 0, NULL);
++    if (g_object_class_find_property (G_OBJECT_GET_CLASS (mq),
++            "buzztv-interleave-timeout"))
++      g_object_set (mq, "buzztv-interleave-timeout", 20 * GST_MSECOND, NULL);
++    for (i = 0; i < 2; i++) {
++      GstElement *output = gst_element_factory_make ("fakesink", NULL);
++      GstPad *src, *sink;
++      gchar *name = g_strdup_printf ("src_%u", i);
++      g_object_set (output, "sync", FALSE, NULL);
++      gst_bin_add (GST_BIN (pipe), output);
++      push.sink[i] = gst_element_request_pad_simple (mq, "sink_%u");
++      src = gst_element_get_static_pad (mq, name);
++      g_free (name);
++      sink = gst_element_get_static_pad (output, "sink");
++      fail_unless_equals_int (gst_pad_link (src, sink), GST_PAD_LINK_OK);
++      if (i == 1)
++        gst_pad_add_probe (src, GST_PAD_PROBE_TYPE_BUFFER,
++            buzztv_drop_codec_header, NULL, NULL);
++      gst_object_unref (src);
++      gst_object_unref (sink);
++    }
++    fail_unless_equals_int (gst_element_set_state (pipe, GST_STATE_PLAYING),
++        GST_STATE_CHANGE_ASYNC);
++    push.result = GST_FLOW_CUSTOM_SUCCESS;
++    push.header_only = header != 0;
++    thread = g_thread_new ("single-demux-producer", buzztv_unbalanced_push, &push);
++    message = gst_bus_timed_pop_filtered (GST_ELEMENT_BUS (pipe), 2 * GST_SECOND,
++        GST_MESSAGE_ERROR);
++    g_object_get (mq, "buzztv-buffer-used-bytes", &used, NULL);
++    fail_unless (used <= 128);
++    gst_element_set_state (pipe, GST_STATE_NULL);
++    g_thread_join (thread);
++    fail_unless (message != NULL, "single producer remained stuck behind the missing audio");
++    fail_unless_equals_int (push.result, GST_FLOW_ERROR);
++    gst_message_unref (message);
++    g_object_get (mq, "buzztv-buffer-used-bytes", &used, NULL);
++    fail_unless_equals_uint64 (used, 0);
++    for (i = 0; i < 2; i++) {
++      gst_element_release_request_pad (mq, push.sink[i]);
++      gst_object_unref (push.sink[i]);
++    }
++    gst_object_unref (pipe);
++  }
++}
++GST_END_TEST;
++
+ static Suite *
+ multiqueue_suite (void)
+ {
+@@ -1742,6 +2145,11 @@ multiqueue_suite (void)
+   TCase *tc_chain = tcase_create ("general");
+ 
+   suite_add_tcase (s, tc_chain);
++  tcase_add_test (tc_chain, test_buzztv_readahead_survives_interleave_and_rate);
++  tcase_add_test (tc_chain, test_buzztv_shared_budget_drain_flush_and_remove);
++  tcase_add_test (tc_chain, test_buzztv_oversized_packet_fails_with_bounded_budget);
++  tcase_add_test (tc_chain, test_buzztv_unbalanced_preroll_fails_without_exceeding_budget);
++  tcase_add_test (tc_chain, test_buzztv_preroll_ack_tracks_flush_not_pad_lifecycle);
+   tcase_add_test (tc_chain, test_simple_create_destroy);
+   tcase_add_test (tc_chain, test_simple_pipeline);
+   tcase_add_test (tc_chain, test_simple_shutdown_while_running);
+-- 
+2.56.1
+

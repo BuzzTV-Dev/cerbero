@@ -1,0 +1,233 @@
+name: iOS build
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a release asset after building and verifying both slices
+        type: boolean
+        default: false
+      release_tag:
+        description: Optional release tag (defaults to ios-<version>-<run number>)
+        type: string
+        default: ''
+  push:
+    branches: [buzztv-1.28, codex/mpegts-buffered-ranges]
+    tags: ['ios-*']
+    paths:
+      - '.github/workflows/buzztv-ios.yml'
+      - 'ci/buzztv/*ios*'
+      - 'config/cross-ios*.cbc'
+      - 'packages/gstreamer-1.0-buzztv-ios/**'
+      - 'recipes/gstreamer-1.0/*.patch'
+
+permissions:
+  contents: read
+
+env:
+  CERBERO_ARGS: '--timestamps --clocktime -v debug'
+  CERBERO_PACKAGE: gstreamer-1.0-buzztv-ios
+  GSTREAMER_IOS_MINIMUM: '15.0'
+
+jobs:
+  build:
+    name: ios-universal ${{ matrix.slice }}
+    # Cross-compilation needs Xcode, not an arm64 host. Reserve scarce arm64 runners for the runtime probe.
+    runs-on: macos-26-intel
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slice: ios-arm64
+            sdk: iphoneos
+            config: cross-ios-arm64.cbc
+          - slice: ios-arm64-simulator
+            sdk: iphonesimulator
+            config: cross-ios-sim-arm64.cbc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check host and packaging guards
+        run: |
+          set -eux
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          probe=$(mktemp -d "${TMPDIR:-/tmp}/buzztv-nm.XXXXXX")
+          trap 'rm -rf "$probe"' EXIT
+          printf 'int buzztv_nm_probe(void) { return 0; }\n' |
+            xcrun --sdk '${{ matrix.sdk }}' clang -arch arm64 -c -x c - -o "$probe/native.o"
+          xcrun nm --no-llvm-bc -m "$probe/native.o" | grep ' external _buzztv_nm_probe$'
+          # zvbi needs Automake >= 1.16. Cerbero's bundled 1.15.1 is too old;
+          # its recipe already prefers the host autoreconf's directory on PATH.
+          brew install automake
+          automake --version
+          aclocal --version
+          if command -v ccache; then ccache --version; else echo 'ccache unavailable; cache launcher disabled'; fi
+          df -h /
+          PYTHONDONTWRITEBYTECODE=1 python3 ci/buzztv/test_ios_framework.py
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.slice }}-${{ github.run_id }}
+          restore-keys: ccache-${{ matrix.slice }}-
+      - name: Configure Cerbero
+        run: |
+          set -eux
+          cat > ci-localconf.cbc <<EOF
+          home_dir = '${{ github.workspace }}/cb'
+          local_sources = '${{ github.workspace }}/cerbero-sources'
+          prefix = '${{ github.workspace }}/sdk'
+          use_ccache = bool(__import__('shutil').which('ccache'))
+          num_of_cpus = 3
+          ios_min_version = '${{ env.GSTREAMER_IOS_MINIMUM }}'
+          EOF
+          echo "CCACHE_DIR=${{ github.workspace }}/.ccache" >> "$GITHUB_ENV"
+          echo 'CCACHE_MAXSIZE=1G' >> "$GITHUB_ENV"
+          echo 'CCACHE_COMPRESS=true' >> "$GITHUB_ENV"
+          echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
+          version=$(sed -n "s/^CERBERO_VERSION = '\(.*\)'/\1/p" cerbero/enums.py)
+          test -n "$version"
+          echo "GST_VERSION=$version" >> "$GITHUB_ENV"
+          echo "CERBERO=./cerbero-uninstalled -c config/${{ matrix.config }} -c config/buzztv-gstreamer-branch.cbc -c ci-localconf.cbc" >> "$GITHUB_ENV"
+          echo "CERBERO_UNPINNED=./cerbero-uninstalled -c config/${{ matrix.config }} -c ci-localconf.cbc" >> "$GITHUB_ENV"
+      - name: Bootstrap
+        run: |
+          set -eux
+          $CERBERO $CERBERO_ARGS show-config
+          $CERBERO $CERBERO_ARGS fetch-bootstrap --jobs=3
+          $CERBERO $CERBERO_ARGS bootstrap --system=yes --assume-yes
+      - name: Prepare private buzztv-1.28 source
+        run: |
+          set -eux
+          $CERBERO_UNPINNED $CERBERO_ARGS fetch gstreamer-1.0 --jobs=3
+          ./tools/buzztv-prepare-gstreamer-branch.sh "${{ github.workspace }}/cerbero-sources/gstreamer-1.0"
+      - name: Fetch sources
+        run: |
+          set -eu
+          for attempt in 1 2 3; do
+            if $CERBERO $CERBERO_ARGS fetch-package --jobs=3 --deps "$CERBERO_PACKAGE"; then
+              exit 0
+            fi
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: Build static SDK dependencies
+        run: $CERBERO $CERBERO_ARGS package --only-build-deps --offline --jobs=2 "$CERBERO_PACKAGE"
+      - name: Link dynamic framework slice
+        run: |
+          python3 ci/buzztv/build-ios-framework.py --prefix "$PWD/sdk" \
+            --sdk '${{ matrix.sdk }}' --output "$PWD/slice" \
+            --version "$GST_VERSION" --build-number '${{ github.run_number }}' \
+            --minimum-ios "$GSTREAMER_IOS_MINIMUM"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gstreamer-${{ matrix.slice }}
+          path: |
+            slice/BuzztvGStreamer.framework/**
+            slice/framework-receipt.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.slice }}
+          path: |
+            cb/logs/**
+            ci-localconf.cbc
+            slice/link-work/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+  probe:
+    name: verify arm64 simulator SDK
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: gstreamer-ios-arm64-simulator
+          path: probe
+      - name: Verify static registration on simulator
+        run: python3 ci/buzztv/verify-ios-simulator.py probe/BuzztvGStreamer.framework simulator-probe.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-probe
+          path: simulator-probe.json
+          if-no-files-found: error
+          retention-days: 30
+
+  assemble:
+    name: assemble ios-universal
+    needs: build
+    runs-on: macos-26-intel
+    outputs:
+      version: ${{ steps.bundle.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gstreamer-ios-*
+          path: slices
+      - name: Assemble and verify bundle
+        id: bundle
+        run: |
+          set -eux
+          version=$(sed -n "s/^CERBERO_VERSION = '\(.*\)'/\1/p" cerbero/enums.py)
+          echo "GST_VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          mkdir dist
+          chmod +x slices/gstreamer-ios-arm64/BuzztvGStreamer.framework/BuzztvGStreamer
+          chmod +x slices/gstreamer-ios-arm64-simulator/BuzztvGStreamer.framework/BuzztvGStreamer
+          xcodebuild -create-xcframework \
+            -framework "$PWD/slices/gstreamer-ios-arm64/BuzztvGStreamer.framework" \
+            -framework "$PWD/slices/gstreamer-ios-arm64-simulator/BuzztvGStreamer.framework" \
+            -output "$PWD/dist/BuzztvGStreamer.xcframework"
+          python3 ci/buzztv/verify-ios-bundle.py dist/BuzztvGStreamer.xcframework
+          cp slices/gstreamer-ios-arm64/framework-receipt.json dist/ios-arm64-receipt.json
+          cp slices/gstreamer-ios-arm64-simulator/framework-receipt.json dist/ios-arm64-simulator-receipt.json
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent BuzztvGStreamer.xcframework "gstreamer-1.0-ios-universal-${version}.zip")
+          (cd dist && shasum -a 256 "gstreamer-1.0-ios-universal-${version}.zip" > "gstreamer-1.0-ios-universal-${version}.zip.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gstreamer-1.0-ios-universal-${{ env.GST_VERSION }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+            dist/*receipt.json
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: publish verified iOS SDK
+    needs: [assemble, probe]
+    if: inputs.publish || startsWith(github.ref, 'refs/tags/ios-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GST_VERSION: ${{ needs.assemble.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: gstreamer-1.0-ios-universal-${{ needs.assemble.outputs.version }}
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-simulator-probe
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -eu
+          (cd dist && sha256sum -c "gstreamer-1.0-ios-universal-${GST_VERSION}.zip.sha256")
+          tag="${RELEASE_TAG:-ios-${GST_VERSION}-${{ github.run_number }}}"
+          case "$GITHUB_REF" in refs/tags/ios-*) tag="$GITHUB_REF_NAME" ;; esac
+          gh release create "$tag" dist/*.zip dist/*.sha256 dist/simulator-probe.json \
+            --target "$GITHUB_SHA" --title "GStreamer ${GST_VERSION} for iOS" \
+            --notes "Dynamic iOS arm64 and arm64 Simulator framework, built from ${GITHUB_SHA}. Simulator SDK probe passes; this does not establish app/device playback parity."

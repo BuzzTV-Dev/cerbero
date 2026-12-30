@@ -1,0 +1,30 @@
+From 0e639ddc0f3e09cc8d4c392fd7236201a6473a18 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Wed, 30 Dec 2026 21:20:54 +0200
+Subject: [PATCH 26/29] decodebin3: wait for a stream's caps before choosing
+ its decoder
+
+---
+ .../gst-plugins-base/gst/playback/gstdecodebin3.c        | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c b/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
+index bb3930d..c5b919e 100644
+--- a/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
++++ b/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
+@@ -4164,6 +4164,15 @@ db_output_stream_reconfigure (DecodebinOutputStream * output, GstMessage ** msg)
+ static GstPadProbeReturn
+ idle_reconfigure (GstPad * pad, GstPadProbeInfo * info, MultiQueueSlot * slot)
+ {
++  /* The pad can be idle between a stream's STREAM_START and its CAPS event. Until
++   * then the stream might only have the caps the demuxer announced (without
++   * stream-format for example), which no decoder accepts, and the stream would be
++   * dropped as missing a plugin. The CAPS event does the reconfiguration. */
++  if (!gst_pad_has_current_caps (pad)) {
++    GST_DEBUG_OBJECT (pad, "No caps yet, waiting for the CAPS event");
++    return GST_PAD_PROBE_REMOVE;
++  }
++
+   mq_slot_check_reconfiguration (slot);
+ 
+   return GST_PAD_PROBE_REMOVE;

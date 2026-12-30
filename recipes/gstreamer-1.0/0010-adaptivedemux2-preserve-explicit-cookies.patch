@@ -1,0 +1,88 @@
+From 8abe957d22332995b93005c597f12c738e9a04f0 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Mon, 7 Dec 2026 20:00:38 +0200
+Subject: [PATCH] adaptivedemux2: preserve explicit cookies over the automatic
+ jar
+
+---
+ .../ext/adaptivedemux2/downloadhelper.c             |  9 +++++++--
+ .../tests/check/elements/adaptive_http_headers.c    | 13 +++++++++++--
+ 2 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
+index 57d3a48..d0e9a71 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/downloadhelper.c
+@@ -956,7 +956,8 @@ apply_extra_header (const GstIdStr * name, const GValue * value,
+   const gchar *text;
+   const gchar *field = gst_id_str_as_str (name);
+   const gchar *p;
+-  SoupMessageHeaders *headers = user_data;
++  SoupMessage *msg = user_data;
++  SoupMessageHeaders *headers = _soup_message_get_request_headers (msg);
+ 
+   if (!G_VALUE_HOLDS_STRING (value))
+     return TRUE;
+@@ -970,6 +971,10 @@ apply_extra_header (const GstIdStr * name, const GValue * value,
+   /* In particular, avoid a second User-Agent beside the inherited one. */
+   _soup_message_headers_remove (headers, field);
+   _soup_message_headers_append (headers, field, text);
++  /* Like souphttpsrc's explicit cookies property: the automatic jar would
++   * replace this header, especially on a child served by another origin. */
++  if (g_ascii_strcasecmp (field, "Cookie") == 0)
++    _soup_message_disable_feature (msg, _soup_cookie_jar_get_type ());
+   return TRUE;
+ }
+ 
+@@ -1330,7 +1335,7 @@ downloadhelper_submit_request (DownloadHelper * dh,
+ 
+     if (dh->extra_headers)
+       gst_structure_foreach_id_str (dh->extra_headers, apply_extra_header,
+-          msg_headers);
++          msg);
+ 
+     transfer_task = transfer_task_new_soup (dh, request, msg, blocking);
+ 
+diff --git a/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c b/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c
+index abcf45d..7c10503 100644
+--- a/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c
++++ b/subprojects/gst-plugins-good/tests/check/elements/adaptive_http_headers.c
+@@ -109,9 +109,15 @@ GST_START_TEST (test_downloads_use_latest_explicit_headers)
+   helper = downloadhelper_new (clock);
+   downloadhelper_set_user_agent (helper, "inherited-agent");
+   fail_unless (downloadhelper_start (helper));
++  {
++    gchar *origin = g_strdup_printf ("http://127.0.0.1:%u/", port);
++    downloadhelper_add_cookie (helper, origin, "sid=inherited; Path=/");
++    g_free (origin);
++  }
+   headers = gst_structure_new ("headers", "Authorization", G_TYPE_STRING,
+       "Bearer fixture-one", "User-Agent", G_TYPE_STRING, "fixture-agent",
+-      "X-Old", G_TYPE_STRING, "old", NULL);
++      "X-Old", G_TYPE_STRING, "old", "Cookie", G_TYPE_STRING,
++      "sid=explicit", NULL);
+   downloadhelper_set_extra_headers (helper, headers);
+   gst_structure_free (headers);
+ 
+@@ -124,7 +130,8 @@ GST_START_TEST (test_downloads_use_latest_explicit_headers)
+       headers = gst_structure_new ("headers", "Authorization", G_TYPE_STRING,
+           "Bearer fixture-two", "user-agent", G_TYPE_STRING, "next-agent",
+           "X-New", G_TYPE_STRING, "new", "X-Number", G_TYPE_INT, 7,
+-          "X-Line", G_TYPE_STRING, "one\r\nInjected: no", NULL);
++          "X-Line", G_TYPE_STRING, "one\r\nInjected: no", "cookie",
++          G_TYPE_STRING, "sid=next", NULL);
+       downloadhelper_set_extra_headers (helper, headers);
+       gst_structure_free (headers);
+     } else if (i == 5) {
+@@ -155,6 +162,8 @@ GST_START_TEST (test_downloads_use_latest_explicit_headers)
+     assert_header (request, "X-Number", NULL);
+     assert_header (request, "X-Line", NULL);
+     assert_header (request, "Injected", NULL);
++    assert_header (request, "Cookie", i < 4 ? "sid=explicit" :
++        i == 4 ? "sid=next" : "sid=inherited");
+   }
+   g_ptr_array_unref (server.requests);
+   g_object_unref (server.cancel);
+-- 
+2.56.1
+

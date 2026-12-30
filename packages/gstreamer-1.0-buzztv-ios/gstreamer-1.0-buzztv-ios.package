@@ -1,0 +1,25 @@
+# Same SDK dependency categories as Android. CI builds only the dependencies;
+# ci/buzztv/build-ios-framework.py selects mobile plugins and creates the dynamic framework.
+class SDKPackage(custom.GStreamer, package.SDKPackage):
+
+    name = 'gstreamer-1.0-buzztv-ios'
+    shortdesc = 'GStreamer 1.0 for the BuzzTV iOS app'
+    longdesc = 'The subset of GStreamer 1.0 that the BuzzTV iOS app links'
+    title = 'GStreamer 1.0 for iOS'
+    sdk_version = '1.0'
+    uuid = '4dfdb0c9-0252-4b84-9a2c-078a375644af'
+    ignore_package_prefix = True
+
+    packages = [
+        # (name, required, selected)
+        ('gstreamer-1.0-core', True, True),
+        ('gstreamer-1.0-system', False, True),
+        ('gstreamer-1.0-playback', False, True),
+        ('gstreamer-1.0-codecs', False, True),
+        ('gstreamer-1.0-codecs-restricted', False, True),
+        ('gstreamer-1.0-net', False, True),
+        ('gstreamer-1.0-effects', False, True),
+        ('gstreamer-1.0-libav', False, True),
+    ]
+
+    root_env_var = 'GSTREAMER_1_0_ROOT_%(arch)s'

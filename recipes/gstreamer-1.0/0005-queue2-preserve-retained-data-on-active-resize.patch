@@ -1,0 +1,817 @@
+From b30037ff153ce453ce01bde736bccea99354edd6 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Thu, 3 Dec 2026 23:11:38 +0200
+Subject: [PATCH] queue2: preserve retained data across active ring resizing
+
+---
+ .../gstreamer/plugins/elements/gstqueue2.c    | 256 +++++++++++-
+ .../gstreamer/tests/check/elements/queue2.c   | 389 +++++++++++++++++-
+ 2 files changed, 623 insertions(+), 22 deletions(-)
+
+diff --git a/subprojects/gstreamer/plugins/elements/gstqueue2.c b/subprojects/gstreamer/plugins/elements/gstqueue2.c
+index 67c1ca7..03e942d 100644
+--- a/subprojects/gstreamer/plugins/elements/gstqueue2.c
++++ b/subprojects/gstreamer/plugins/elements/gstqueue2.c
+@@ -147,6 +147,7 @@ enum
+   PROP_TEMP_LOCATION,
+   PROP_TEMP_REMOVE,
+   PROP_RING_BUFFER_MAX_SIZE,
++  PROP_RING_BUFFER_RESIZABLE,
+   PROP_AVG_IN_RATE,
+   PROP_USE_BITRATE_QUERY,
+   PROP_BITRATE,
+@@ -441,7 +442,9 @@ gst_queue2_class_init (GstQueue2Class * klass)
+    * GstQueue2:ring-buffer-max-size
+    *
+    * The maximum size of the ring buffer in bytes. If set to 0, the ring
+-   * buffer is disabled. Default 0.
++   * buffer is disabled. Default 0. BuzzTV builds preserve retained bytes across
++   * positive active size changes. A failed resize keeps the old property value;
++   * disabling or changing the backing-store kind requires a stopped element.
+    */
+   obj_props[PROP_RING_BUFFER_MAX_SIZE] =
+       g_param_spec_uint64 ("ring-buffer-max-size",
+@@ -450,6 +453,13 @@ gst_queue2_class_init (GstQueue2Class * klass)
+       0, G_MAXUINT64, DEFAULT_RING_BUFFER_MAX_SIZE,
+       G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+ 
++  /* Private BuzzTV capability: older queue2 builds expose the size property
++   * but changing its modulus while active corrupts retained byte mappings. */
++  obj_props[PROP_RING_BUFFER_RESIZABLE] =
++      g_param_spec_boolean ("ring-buffer-resizable", "Safe active ring resize",
++      "Positive active capacity changes preserve retained bytes", TRUE,
++      G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
++
+   /**
+    * GstQueue2:avg-in-rate
+    *
+@@ -1648,6 +1658,9 @@ gst_queue2_create_read (GstQueue2 * queue, guint64 offset, guint length,
+ 
+     /* configure how much/whether to read */
+     status = gst_queue2_have_data (queue, rpos, remaining);
++    /* A seek or wait can release qlock while the host resizes the ring. */
++    rb_size = queue->ring_buffer_max_size;
++    max_size = QUEUE_MAX_BYTES (queue);
+     if (status == QUEUE_DATA_ERROR) {
+       ret = queue->srcresult == GST_FLOW_OK ? GST_FLOW_ERROR : queue->srcresult;
+       goto read_error;
+@@ -2089,6 +2102,10 @@ gst_queue2_create_write (GstQueue2 * queue, GstBuffer * buffer)
+         /* wait until there is some free space */
+         GST_QUEUE2_WAIT_DEL_CHECK (queue, queue->sinkresult, out_flushing);
+       }
++      /* A wait/post can release qlock while a resize replaces the store. */
++      rb_size = queue->ring_buffer_max_size;
++      ring_buffer = queue->ring_buffer;
++      writing_pos = queue->current->rb_writing_pos;
+       /* get the amount of space we have */
+       space = QUEUE_MAX_BYTES (queue) - queue->cur_level.bytes;
+ 
+@@ -3457,9 +3474,16 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+       GstBufferingMode mode;
+       gint avg_in, avg_out;
+       gint64 buffering_left;
++      gboolean has_store, is_eos = FALSE;
++      guint64 writing_pos = 0, retained_start = 0;
++      GArray *ranges = NULL;
++      typedef struct {
++        guint64 start, stop;
++      } BufferedRange;
+ 
+       GST_DEBUG_OBJECT (queue, "query buffering");
+ 
++      GST_QUEUE2_MUTEX_LOCK (queue);
+       get_buffering_level (queue, &is_buffering, &percent);
+       percent = convert_to_buffering_percent (queue, percent);
+       gst_query_set_buffering_percent (query, is_buffering, percent);
+@@ -3469,23 +3493,36 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+       gst_query_set_buffering_stats (query, mode, avg_in, avg_out,
+           buffering_left);
+ 
+-      if (!QUEUE_IS_USING_QUEUE (queue)) {
+-        /* add ranges for download and ringbuffer buffering */
+-        GstFormat format;
+-        gint64 start, stop, range_start, range_stop;
+-        guint64 writing_pos, retained_start;
+-        gint64 estimated_total;
+-        gint64 duration;
+-        gboolean peer_res, is_eos;
+-        GstQueue2Range *queued_ranges;
+-
+-        /* we need a current download region */
+-        if (queue->current == NULL)
++      has_store = !QUEUE_IS_USING_QUEUE (queue);
++      if (has_store) {
++        GstQueue2Range *walk;
++        if (!queue->current) {
++          GST_QUEUE2_MUTEX_UNLOCK (queue);
+           return FALSE;
+-
++        }
+         writing_pos = queue->current->writing_pos;
+         retained_start = get_retained_start (queue, queue->current);
+         is_eos = queue->is_eos;
++        ranges = g_array_new (FALSE, FALSE, sizeof (BufferedRange));
++        for (walk = queue->ranges; walk; walk = walk->next) {
++          BufferedRange range = { get_retained_start (queue, walk),
++            walk->writing_pos
++          };
++          g_array_append_val (ranges, range);
++        }
++      }
++      /* No range pointers escape qlock. Upstream queries can re-enter us and
++       * resize or refill the ring, so never hold the lock over that callback. */
++      GST_QUEUE2_MUTEX_UNLOCK (queue);
++
++      if (has_store) {
++        /* add ranges for download and ringbuffer buffering */
++        GstFormat format;
++        gint64 start, stop, range_start, range_stop;
++        gint64 estimated_total;
++        gint64 duration = -1;
++        gboolean peer_res;
++        guint i;
+ 
+         if (is_eos) {
+           /* we're EOS, we know the duration in bytes now */
+@@ -3514,8 +3551,10 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+         switch (format) {
+           case GST_FORMAT_PERCENT:
+             /* we need duration */
+-            if (!peer_res)
++            if (!peer_res) {
++              g_array_unref (ranges);
+               goto peer_failed;
++            }
+ 
+             /* get our available data relative to the duration */
+             if (duration != -1) {
+@@ -3540,9 +3579,9 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+         }
+ 
+         /* fill out the buffered ranges */
+-        for (queued_ranges = queue->ranges; queued_ranges;
+-            queued_ranges = queued_ranges->next) {
+-          guint64 retained_start = get_retained_start (queue, queued_ranges);
++        for (i = 0; i < ranges->len; i++) {
++          BufferedRange range = g_array_index (ranges, BufferedRange, i);
++          guint64 retained_start = range.start;
+           switch (format) {
+             case GST_FORMAT_PERCENT:
+               if (duration == -1) {
+@@ -3555,11 +3594,11 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+                   retained_start, duration);
+               range_stop =
+                   gst_util_uint64_scale (GST_FORMAT_PERCENT_MAX,
+-                  queued_ranges->writing_pos, duration);
++                  range.stop, duration);
+               break;
+             case GST_FORMAT_BYTES:
+               range_start = retained_start;
+-              range_stop = queued_ranges->writing_pos;
++              range_stop = range.stop;
+               break;
+             default:
+               range_start = -1;
+@@ -3574,6 +3613,7 @@ gst_queue2_handle_src_query (GstPad * pad, GstObject * parent, GstQuery * query)
+           gst_query_add_buffering_range (query, range_start, range_stop);
+         }
+ 
++        g_array_unref (ranges);
+         gst_query_set_buffering_range (query, format, start, stop,
+             estimated_total);
+       }
+@@ -3964,6 +4004,175 @@ gst_queue2_change_state (GstElement * element, GstStateChange transition)
+ #define QUEUE_THRESHOLD_CHANGE(q)\
+   GST_QUEUE2_SIGNAL_ADD (queue);
+ 
++/* Called with qlock. Stage the new store before changing the mapping: a failed
++ * allocation/copy leaves the old ring and its retained ranges intact. Physical
++ * bytes are ordered from the current write cursor, so shrinking drops the oldest
++ * bytes even when source ranges are disjoint after a refetch. */
++static gboolean
++gst_queue2_resize_ring (GstQueue2 * queue, guint64 size)
++{
++  guint64 old_size = queue->ring_buffer_max_size;
++  guint64 anchor, keep, floor;
++  GstQueue2Range *range, *ranges = NULL, **tail = &ranges, *current = NULL;
++  guint8 *memory = NULL;
++  FILE *file = NULL;
++  gchar *name = NULL;
++  gboolean created = FALSE;
++
++  if (size == old_size)
++    return TRUE;
++  if (!queue->ring_buffer && !queue->temp_file) {
++    queue->ring_buffer_max_size = size;
++    return TRUE;
++  }
++  /* Changing backing-store kind requires a stopped element. Writes use guint
++   * sizes; do not admit an active capacity their arithmetic cannot represent. */
++  if (!size || !old_size || size > G_MAXUINT || !queue->current)
++    return FALSE;
++#ifdef G_OS_WIN32
++  /* Replacing an open file is not atomic there. BuzzTV uses POSIX platforms. */
++  if (queue->temp_file)
++    return FALSE;
++#endif
++  anchor = queue->current->rb_writing_pos;
++  keep = MIN (old_size, size);
++  floor = old_size - keep;
++
++  if (queue->temp_file) {
++    gint fd;
++    if (fflush (queue->temp_file))
++      goto failed;
++    name = g_strdup (queue->temp_template);
++#ifdef __BIONIC__
++    fd = g_mkstemp_full (name, O_RDWR | O_LARGEFILE, S_IRUSR | S_IWUSR);
++#else
++    fd = g_mkstemp (name);
++#endif
++    if (fd < 0)
++      goto failed;
++    created = TRUE;
++    file = fdopen (fd, "wb+");
++    if (!file) {
++      close (fd);
++      goto failed;
++    }
++  } else {
++    memory = g_try_malloc (size);
++    if (!memory)
++      goto failed;
++  }
++
++  for (range = queue->ranges; range; range = range->next) {
++    guint64 logical = get_retained_start (queue, range);
++    guint64 remaining = range->writing_pos - logical;
++    guint64 physical = (range->rb_offset + logical - range->offset) % old_size;
++    guint64 linear = (physical + old_size - anchor) % old_size;
++
++    while (remaining) {
++      guint64 span = MIN (remaining, old_size - linear);
++      guint64 discard = linear < floor ? MIN (span, floor - linear) : 0;
++      guint64 count = span - discard;
++
++      if (count) {
++        GstQueue2Range *copy = g_try_new (GstQueue2Range, 1);
++        guint64 done = 0;
++        if (!copy)
++          goto failed;
++        *copy = *range;
++        copy->next = NULL;
++        copy->offset = logical + discard;
++        copy->writing_pos = copy->offset + count;
++        copy->rb_offset = linear + discard - floor;
++        copy->rb_writing_pos = (copy->rb_offset + count) % size;
++        copy->reading_pos = CLAMP (copy->reading_pos, copy->offset,
++            copy->writing_pos);
++        copy->max_reading_pos = MAX (copy->max_reading_pos, copy->offset);
++        *tail = copy;
++        tail = &copy->next;
++        if (range == queue->current && copy->writing_pos == range->writing_pos)
++          current = copy;
++
++        while (done < count) {
++          guint8 bytes[65536];
++          gsize length = MIN (count - done, sizeof (bytes));
++          guint64 from = (anchor + linear + discard + done) % old_size;
++          guint64 to = copy->rb_offset + done;
++          length = MIN (length, old_size - from);
++          if (file) {
++            if (FSEEK_FILE (queue->temp_file, from) ||
++                fread (bytes, 1, length, queue->temp_file) != length ||
++                FSEEK_FILE (file, to) || fwrite (bytes, 1, length, file) != length)
++              goto failed;
++          } else {
++            memcpy (memory + to, queue->ring_buffer + from, length);
++          }
++          done += length;
++        }
++      }
++      logical += span;
++      remaining -= span;
++      linear = 0;
++    }
++  }
++  /* An empty current range still owns the next source write position. */
++  if (!current) {
++    current = g_try_new (GstQueue2Range, 1);
++    if (!current)
++      goto failed;
++    *current = *queue->current;
++    current->offset = current->writing_pos;
++    current->rb_offset = current->rb_writing_pos = keep % size;
++    current->next = NULL;
++    /* Keep source ordering, including a refetched current range before another. */
++    tail = &ranges;
++    while (*tail && (*tail)->offset < current->offset)
++      tail = &(*tail)->next;
++    current->next = *tail;
++    *tail = current;
++  }
++
++  if (file) {
++    /* Rename on the same filesystem leaves the old descriptor usable until the
++     * whole copy succeeds. temp-location and its cleanup contract stay stable. */
++    if (fflush (file) || g_rename (name, queue->temp_location))
++      goto failed;
++    fclose (queue->temp_file);
++    queue->temp_file = file;
++    file = NULL;
++  } else {
++    g_free (queue->ring_buffer);
++    queue->ring_buffer = memory;
++    memory = NULL;
++  }
++  clean_ranges (queue);
++  queue->ranges = ranges;
++  queue->current = current;
++  queue->ring_buffer_max_size = size;
++  update_cur_level (queue, current);
++  GST_QUEUE2_SIGNAL_ADD (queue);
++  GST_QUEUE2_SIGNAL_DEL (queue);
++  g_free (name);
++  return TRUE;
++
++failed:
++  while (ranges) {
++    GstQueue2Range *next = ranges->next;
++    g_free (ranges);
++    ranges = next;
++  }
++  g_free (memory);
++  if (file)
++    fclose (file);
++  if (name) {
++    if (created)
++      g_unlink (name);
++    g_free (name);
++  }
++  if (queue->temp_file)
++    clearerr (queue->temp_file);
++  return FALSE;
++}
++
+ static void
+ gst_queue2_set_temp_template (GstQueue2 * queue, const gchar * template)
+ {
+@@ -4064,7 +4273,9 @@ gst_queue2_set_property (GObject * object,
+       queue->temp_remove = g_value_get_boolean (value);
+       break;
+     case PROP_RING_BUFFER_MAX_SIZE:
+-      queue->ring_buffer_max_size = g_value_get_uint64 (value);
++      if (!gst_queue2_resize_ring (queue, g_value_get_uint64 (value)))
++        GST_WARNING_OBJECT (queue, "Cannot resize active ring; retaining old capacity");
++      QUEUE_CAPACITY_CHANGE (queue);
+       break;
+     case PROP_USE_BITRATE_QUERY:
+       queue->use_bitrate_query = g_value_get_boolean (value);
+@@ -4140,6 +4351,9 @@ gst_queue2_get_property (GObject * object,
+     case PROP_RING_BUFFER_MAX_SIZE:
+       g_value_set_uint64 (value, queue->ring_buffer_max_size);
+       break;
++    case PROP_RING_BUFFER_RESIZABLE:
++      g_value_set_boolean (value, TRUE);
++      break;
+     case PROP_AVG_IN_RATE:
+     {
+       gdouble in_rate = queue->byte_in_rate;
+diff --git a/subprojects/gstreamer/tests/check/elements/queue2.c b/subprojects/gstreamer/tests/check/elements/queue2.c
+index b5628ca..ea0b6a4 100644
+--- a/subprojects/gstreamer/tests/check/elements/queue2.c
++++ b/subprojects/gstreamer/tests/check/elements/queue2.c
+@@ -22,6 +22,10 @@
+ #endif
+ 
+ #include <gst/check/gstcheck.h>
++#include <glib/gstdio.h>
++G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++#include "../../../plugins/elements/gstqueue2.h"
++G_GNUC_END_IGNORE_DEPRECATIONS
+ 
+ static GstElement *
+ setup_queue2 (GstElement * pipe, GstElement * input, GstElement * output)
+@@ -512,6 +516,367 @@ GST_START_TEST (test_percent_overflow)
+ 
+ GST_END_TEST;
+ 
++/* Growing a wrapped ring must not resurrect overwritten bytes; shrinking it
++ * keeps the newest retained bytes with their contents and logical offsets. */
++static void
++do_test_ring_buffer_resize (gboolean disk)
++{
++  GstElement *queue = gst_element_factory_make ("queue2", NULL);
++  GstPad *sink = gst_element_get_static_pad (queue, "sink");
++  GstPad *src = gst_element_get_static_pad (queue, "src");
++  GstSegment segment;
++  GstBuffer *buffer = NULL;
++  GstQuery *query;
++  gint64 start, stop;
++  guint i;
++  gchar *directory = NULL;
++  gboolean resizable = FALSE;
++
++  g_object_get (queue, "ring-buffer-resizable", &resizable, NULL);
++  fail_unless (resizable);
++  g_object_set (queue, "ring-buffer-max-size", (guint64) 4096,
++      "max-size-bytes", (guint) 1024, "max-size-buffers", (guint) 0,
++      "max-size-time", (guint64) 0, NULL);
++  if (disk) {
++    gchar *template;
++    directory = g_dir_make_tmp ("queue2-resize-test-XXXXXX", NULL);
++    fail_unless (directory != NULL);
++    template = g_build_filename (directory, "ring-XXXXXX", NULL);
++    g_object_set (queue, "temp-template", template, NULL);
++    g_free (template);
++  }
++  gst_pad_activate_mode (src, GST_PAD_MODE_PULL, TRUE);
++  gst_element_set_state (queue, GST_STATE_PLAYING);
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  gst_pad_send_event (sink, gst_event_new_stream_start ("resize-ring"));
++  gst_pad_send_event (sink, gst_event_new_segment (&segment));
++
++  for (i = 0; i < 5; i++) {
++    buffer = gst_buffer_new_allocate (NULL, 1024, NULL);
++    gst_buffer_memset (buffer, 0, i + 1, 1024);
++    GST_BUFFER_OFFSET (buffer) = i * 1024;
++    fail_unless_equals_int (gst_pad_chain (sink, buffer), GST_FLOW_OK);
++    buffer = NULL;
++    fail_unless_equals_int (gst_pad_get_range (src, i * 1024, 1024,
++            &buffer), GST_FLOW_OK);
++    gst_buffer_unref (buffer);
++  }
++
++  if (disk) {
++    gchar *moved = g_strconcat (directory, ".unavailable", NULL);
++    guint64 capacity;
++    /* A failed staging-file create must leave the active store and mapping. */
++    fail_unless_equals_int (g_rename (directory, moved), 0);
++    g_object_set (queue, "ring-buffer-max-size", (guint64) 8192, NULL);
++    g_object_get (queue, "ring-buffer-max-size", &capacity, NULL);
++    fail_unless_equals_int64 (capacity, 4096);
++    fail_unless_equals_int (g_rename (moved, directory), 0);
++    g_free (moved);
++  }
++
++  g_object_set (queue, "ring-buffer-max-size", (guint64) 8192, NULL);
++  query = gst_query_new_buffering (GST_FORMAT_BYTES);
++  fail_unless (gst_pad_query (src, query));
++  fail_unless_equals_int (gst_query_get_n_buffering_ranges (query), 1);
++  gst_query_parse_nth_buffering_range (query, 0, &start, &stop);
++  fail_unless_equals_int64 (start, 1024);
++  fail_unless_equals_int64 (stop, 5120);
++  gst_query_unref (query);
++
++  buffer = NULL;
++  fail_unless_equals_int (gst_pad_get_range (src, 1024, 4096, &buffer),
++      GST_FLOW_OK);
++  for (i = 0; i < 4; i++) {
++    guint8 bytes[1024];
++    guint j;
++    fail_unless_equals_int (gst_buffer_extract (buffer, i * 1024, bytes,
++            sizeof (bytes)), sizeof (bytes));
++    for (j = 0; j < sizeof (bytes); j++)
++      fail_unless_equals_int (bytes[j], i + 2);
++  }
++  gst_buffer_unref (buffer);
++
++  g_object_set (queue, "ring-buffer-max-size", (guint64) 1536, NULL);
++  {
++    guint64 capacity;
++    /* Disabling a live backing store requires teardown, never an unbounded file. */
++    g_object_set (queue, "ring-buffer-max-size", (guint64) 0, NULL);
++    g_object_get (queue, "ring-buffer-max-size", &capacity, NULL);
++    fail_unless_equals_int64 (capacity, 1536);
++  }
++  if (disk) {
++    gchar *location = NULL;
++    GStatBuf st;
++    g_object_get (queue, "temp-location", &location, NULL);
++    fail_unless_equals_int (g_stat (location, &st), 0);
++    fail_unless_equals_int64 (st.st_size, 1536);
++    g_free (location);
++  }
++  query = gst_query_new_buffering (GST_FORMAT_BYTES);
++  fail_unless (gst_pad_query (src, query));
++  gst_query_parse_nth_buffering_range (query, 0, &start, &stop);
++  fail_unless_equals_int64 (start, 3584);
++  fail_unless_equals_int64 (stop, 5120);
++  gst_query_unref (query);
++  buffer = NULL;
++  fail_unless_equals_int (gst_pad_get_range (src, 3584, 1536, &buffer),
++      GST_FLOW_OK);
++  for (i = 0; i < 1536; i++) {
++    guint8 byte;
++    gst_buffer_extract (buffer, i, &byte, 1);
++    fail_unless_equals_int (byte, i < 512 ? 4 : 5);
++  }
++  gst_buffer_unref (buffer);
++
++  buffer = gst_buffer_new_allocate (NULL, 1024, NULL);
++  gst_buffer_memset (buffer, 0, 6, 1024);
++  GST_BUFFER_OFFSET (buffer) = 5120;
++  fail_unless_equals_int (gst_pad_chain (sink, buffer), GST_FLOW_OK);
++  buffer = NULL;
++  fail_unless_equals_int (gst_pad_get_range (src, 5120, 1024, &buffer),
++      GST_FLOW_OK);
++  for (i = 0; i < 1024; i++) {
++    guint8 byte;
++    gst_buffer_extract (buffer, i, &byte, 1);
++    fail_unless_equals_int (byte, 6);
++  }
++  gst_buffer_unref (buffer);
++
++  gst_element_set_state (queue, GST_STATE_NULL);
++  gst_object_unref (sink);
++  gst_object_unref (src);
++  gst_object_unref (queue);
++  if (directory) {
++    fail_unless_equals_int (g_rmdir (directory), 0);
++    g_free (directory);
++  }
++}
++
++typedef struct {
++  GstElement *queue;
++  gboolean armed;
++} ResizeDuringQuery;
++
++static gboolean
++resize_during_duration_query (GstPad * pad, GstObject * parent, GstQuery * query)
++{
++  ResizeDuringQuery *state = gst_pad_get_element_private (pad);
++  if (GST_QUERY_TYPE (query) == GST_QUERY_DURATION) {
++    if (state->armed) {
++      state->armed = FALSE;
++      /* The queue must not hold qlock across this external callback. */
++      g_object_set (state->queue, "ring-buffer-max-size", (guint64) 2048, NULL);
++    }
++    gst_query_set_duration (query, GST_FORMAT_BYTES, 5120);
++    return TRUE;
++  }
++  return gst_pad_query_default (pad, parent, query);
++}
++
++GST_START_TEST (test_ring_buffer_query_during_resize)
++{
++  GstElement *queue = gst_element_factory_make ("queue2", NULL);
++  GstPad *sink = gst_element_get_static_pad (queue, "sink");
++  GstPad *src = gst_element_get_static_pad (queue, "src");
++  GstPad *upstream = gst_pad_new ("resize-source", GST_PAD_SRC);
++  ResizeDuringQuery state = { queue, FALSE };
++  GstSegment segment;
++  GstQuery *query;
++  gint64 start, stop, range_start, range_stop;
++  guint i;
++
++  gst_pad_set_element_private (upstream, &state);
++  gst_pad_set_query_function (upstream, resize_during_duration_query);
++  gst_pad_set_active (upstream, TRUE);
++  fail_unless_equals_int (gst_pad_link (upstream, sink), GST_PAD_LINK_OK);
++  g_object_set (queue, "ring-buffer-max-size", (guint64) 4096,
++      "max-size-bytes", (guint) 1024, "max-size-buffers", (guint) 0,
++      "max-size-time", (guint64) 0, NULL);
++  gst_pad_activate_mode (src, GST_PAD_MODE_PULL, TRUE);
++  gst_element_set_state (queue, GST_STATE_PLAYING);
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  gst_pad_push_event (upstream, gst_event_new_stream_start ("resize-query"));
++  gst_pad_push_event (upstream, gst_event_new_segment (&segment));
++  for (i = 0; i < 5; i++) {
++    GstBuffer *buffer = gst_buffer_new_allocate (NULL, 1024, NULL);
++    gst_buffer_memset (buffer, 0, i + 1, 1024);
++    GST_BUFFER_OFFSET (buffer) = i * 1024;
++    fail_unless_equals_int (gst_pad_push (upstream, buffer), GST_FLOW_OK);
++    buffer = NULL;
++    fail_unless_equals_int (gst_pad_get_range (src, i * 1024, 1024,
++            &buffer), GST_FLOW_OK);
++    gst_buffer_unref (buffer);
++  }
++  state.armed = TRUE;
++  query = gst_query_new_buffering (GST_FORMAT_BYTES);
++  fail_unless (gst_pad_query (src, query));
++  fail_if (state.armed);
++  fail_unless_equals_int (gst_query_get_n_buffering_ranges (query), 1);
++  gst_query_parse_buffering_range (query, NULL, &start, &stop, NULL);
++  gst_query_parse_nth_buffering_range (query, 0, &range_start, &range_stop);
++  /* A single result must never combine the old head with the resized ranges. */
++  fail_unless_equals_int64 (start, range_start);
++  fail_unless_equals_int64 (stop, range_stop);
++  gst_query_unref (query);
++  gst_element_set_state (queue, GST_STATE_NULL);
++  gst_pad_set_active (upstream, FALSE);
++  gst_object_unref (upstream);
++  gst_object_unref (sink);
++  gst_object_unref (src);
++  gst_object_unref (queue);
++}
++GST_END_TEST;
++
++typedef struct {
++  GstPad *pad;
++  GstBuffer *buffer;
++  GstFlowReturn result;
++} PendingRingIo;
++
++static gpointer
++read_ring_waiter (gpointer data)
++{
++  PendingRingIo *io = data;
++  io->result = gst_pad_get_range (io->pad, 1024, 1024, &io->buffer);
++  return NULL;
++}
++
++/* Synchronize on the actual condition wait, rather than a scheduling sleep.
++ * Private state is used only for positioning the I/O; contents are verified
++ * through the public pad API. */
++static void
++wait_for_ring_io (GstElement * element, gboolean writing)
++{
++  GstQueue2 *queue = GST_QUEUE2_CAST (element);
++  gint64 deadline = g_get_monotonic_time () + G_TIME_SPAN_SECOND;
++  gboolean waiting = FALSE;
++  while (!waiting && g_get_monotonic_time () < deadline) {
++    g_mutex_lock (&queue->qlock);
++    waiting = writing ? queue->waiting_del : queue->waiting_add;
++    g_mutex_unlock (&queue->qlock);
++    if (!waiting)
++      g_usleep (100);
++  }
++  fail_unless (waiting);
++}
++
++GST_START_TEST (test_ring_buffer_resize_waiting_reader)
++{
++  GstElement *queue = gst_element_factory_make ("queue2", NULL);
++  GstPad *sink = gst_element_get_static_pad (queue, "sink");
++  GstPad *src = gst_element_get_static_pad (queue, "src");
++  PendingRingIo io = { src, NULL, GST_FLOW_ERROR };
++  GstSegment segment;
++  GstBuffer *buffer = gst_buffer_new_allocate (NULL, 1024, NULL);
++  GThread *thread;
++  guint i;
++  guint8 bytes[1024];
++
++  g_object_set (queue, "ring-buffer-max-size", (guint64) 4096,
++      "max-size-bytes", (guint) 1024, "max-size-buffers", (guint) 0,
++      "max-size-time", (guint64) 0, NULL);
++  gst_pad_activate_mode (src, GST_PAD_MODE_PULL, TRUE);
++  gst_element_set_state (queue, GST_STATE_PLAYING);
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  gst_pad_send_event (sink, gst_event_new_stream_start ("resize-wait"));
++  gst_pad_send_event (sink, gst_event_new_segment (&segment));
++  gst_buffer_memset (buffer, 0, 1, 1024);
++  GST_BUFFER_OFFSET (buffer) = 0;
++  fail_unless_equals_int (gst_pad_chain (sink, buffer), GST_FLOW_OK);
++  buffer = NULL;
++  fail_unless_equals_int (gst_pad_get_range (src, 0, 1024, &buffer), GST_FLOW_OK);
++  gst_buffer_unref (buffer);
++
++  thread = g_thread_new ("resize-reader", read_ring_waiter, &io);
++  wait_for_ring_io (queue, FALSE);
++  g_object_set (queue, "ring-buffer-max-size", (guint64) 8192, NULL);
++  buffer = gst_buffer_new_allocate (NULL, 1024, NULL);
++  gst_buffer_memset (buffer, 0, 7, 1024);
++  GST_BUFFER_OFFSET (buffer) = 1024;
++  fail_unless_equals_int (gst_pad_chain (sink, buffer), GST_FLOW_OK);
++  g_thread_join (thread);
++  fail_unless_equals_int (io.result, GST_FLOW_OK);
++  fail_unless_equals_int (gst_buffer_extract (io.buffer, 0, bytes,
++          sizeof (bytes)), sizeof (bytes));
++  for (i = 0; i < sizeof (bytes); i++)
++    fail_unless_equals_int (bytes[i], 7);
++  gst_buffer_unref (io.buffer);
++  gst_element_set_state (queue, GST_STATE_NULL);
++  gst_object_unref (sink);
++  gst_object_unref (src);
++  gst_object_unref (queue);
++}
++GST_END_TEST;
++
++static gpointer
++write_ring_waiter (gpointer data)
++{
++  PendingRingIo *io = data;
++  io->result = gst_pad_chain (io->pad, io->buffer);
++  return NULL;
++}
++
++GST_START_TEST (test_ring_buffer_resize_waiting_writer)
++{
++  GstElement *queue = gst_element_factory_make ("queue2", NULL);
++  GstPad *sink = gst_element_get_static_pad (queue, "sink");
++  GstPad *src = gst_element_get_static_pad (queue, "src");
++  PendingRingIo io = { sink, NULL, GST_FLOW_ERROR };
++  GstSegment segment;
++  GstBuffer *buffer = gst_buffer_new_allocate (NULL, 1024, NULL);
++  GThread *thread;
++  guint i, j;
++  guint8 bytes[1024];
++
++  g_object_set (queue, "ring-buffer-max-size", (guint64) 4096,
++      "max-size-bytes", (guint) 1024, "max-size-buffers", (guint) 0,
++      "max-size-time", (guint64) 0, NULL);
++  gst_pad_activate_mode (src, GST_PAD_MODE_PULL, TRUE);
++  gst_element_set_state (queue, GST_STATE_PLAYING);
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  gst_pad_send_event (sink, gst_event_new_stream_start ("resize-writer"));
++  gst_pad_send_event (sink, gst_event_new_segment (&segment));
++  gst_buffer_memset (buffer, 0, 1, 1024);
++  GST_BUFFER_OFFSET (buffer) = 0;
++  fail_unless_equals_int (gst_pad_chain (sink, buffer), GST_FLOW_OK);
++
++  io.buffer = gst_buffer_new_allocate (NULL, 2048, NULL);
++  gst_buffer_memset (io.buffer, 0, 7, 2048);
++  GST_BUFFER_OFFSET (io.buffer) = 1024;
++  thread = g_thread_new ("resize-writer", write_ring_waiter, &io);
++  wait_for_ring_io (queue, TRUE);
++  g_object_set (queue, "ring-buffer-max-size", (guint64) 8192, NULL);
++  for (i = 0; i < 3; i++) {
++    buffer = NULL;
++    fail_unless_equals_int (gst_pad_get_range (src, i * 1024, 1024, &buffer),
++        GST_FLOW_OK);
++    fail_unless_equals_int (gst_buffer_extract (buffer, 0, bytes,
++            sizeof (bytes)), sizeof (bytes));
++    for (j = 0; j < sizeof (bytes); j++)
++      fail_unless_equals_int (bytes[j], i == 0 ? 1 : 7);
++    gst_buffer_unref (buffer);
++  }
++  g_thread_join (thread);
++  fail_unless_equals_int (io.result, GST_FLOW_OK);
++  gst_element_set_state (queue, GST_STATE_NULL);
++  gst_object_unref (sink);
++  gst_object_unref (src);
++  gst_object_unref (queue);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_ring_buffer_resize_memory)
++{
++  do_test_ring_buffer_resize (FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_ring_buffer_resize_file)
++{
++  do_test_ring_buffer_resize (TRUE);
++}
++GST_END_TEST;
++
+ GST_START_TEST (test_ring_buffer_query_excludes_overwritten_bytes)
+ {
+   GstElement *queue2 = gst_element_factory_make ("queue2", NULL);
+@@ -628,7 +993,8 @@ ring_refill_seek_event (GstPad * pad, GstObject * parent, GstEvent * event)
+   return result;
+ }
+ 
+-GST_START_TEST (test_ring_buffer_refetches_expired_bytes)
++static void
++do_test_ring_buffer_refetches_expired_bytes (gboolean resize)
+ {
+   GstElement *queue2 = gst_element_factory_make ("queue2", NULL);
+   GstPad *sinkpad = gst_element_get_static_pad (queue2, "sink");
+@@ -686,6 +1052,11 @@ GST_START_TEST (test_ring_buffer_refetches_expired_bytes)
+     fail_unless_equals_int64 (stop, 12288);
+     gst_query_unref (query);
+   }
++  if (resize) {
++    /* Both disjoint intervals keep their bytes across growth and shrink. */
++    g_object_set (queue2, "ring-buffer-max-size", (guint64) 10240, NULL);
++    g_object_set (queue2, "ring-buffer-max-size", (guint64) 5120, NULL);
++  }
+   /* Refilling the first 256 bytes overwrote the old physical floor, while
+    * bytes immediately after it still contain their original data. */
+   buffer = NULL;
+@@ -713,6 +1084,16 @@ GST_START_TEST (test_ring_buffer_refetches_expired_bytes)
+   gst_object_unref (queue2);
+ }
+ 
++GST_START_TEST (test_ring_buffer_refetches_expired_bytes)
++{
++  do_test_ring_buffer_refetches_expired_bytes (FALSE);
++}
++GST_END_TEST;
++
++GST_START_TEST (test_ring_buffer_resize_disjoint_ranges)
++{
++  do_test_ring_buffer_refetches_expired_bytes (TRUE);
++}
+ GST_END_TEST;
+ 
+ GST_START_TEST (test_small_ring_buffer)
+@@ -1141,6 +1522,12 @@ queue2_suite (void)
+   tcase_add_test (tc_chain, test_filled_read);
+   tcase_add_test (tc_chain, test_percent_overflow);
+   tcase_add_test (tc_chain, test_small_ring_buffer);
++  tcase_add_test (tc_chain, test_ring_buffer_resize_disjoint_ranges);
++  tcase_add_test (tc_chain, test_ring_buffer_query_during_resize);
++  tcase_add_test (tc_chain, test_ring_buffer_resize_waiting_reader);
++  tcase_add_test (tc_chain, test_ring_buffer_resize_waiting_writer);
++  tcase_add_test (tc_chain, test_ring_buffer_resize_memory);
++  tcase_add_test (tc_chain, test_ring_buffer_resize_file);
+   tcase_add_test (tc_chain, test_ring_buffer_query_excludes_overwritten_bytes);
+   tcase_add_test (tc_chain, test_ring_buffer_refetches_expired_bytes);
+   tcase_add_test (tc_chain, test_bitrate_query);
+-- 
+2.56.1
+

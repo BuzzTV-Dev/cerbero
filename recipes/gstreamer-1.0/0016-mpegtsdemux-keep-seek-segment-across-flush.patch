@@ -1,0 +1,247 @@
+From b39cdf836576dfe6ea497414633942a49dd78738 Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Mon, 21 Dec 2026 22:28:33 +0200
+Subject: [PATCH] mpegtsdemux: keep a push mode seek's segment when old data
+ races it
+
+A seek marks every stream for a new segment and commits the segment before
+the BYTES seek reaches upstream, whose flush is what stops the streaming
+thread. Old data that the thread pushes in between uses up the marks, and
+the flush then drops the segment it sent. The new data goes out without
+one: "Got data flow before segment event", and playback goes on from the
+right picture with its position counted from zero.
+
+Keep what the seek armed, and arm it again as the flush ends.
+
+The new test pushes old data between the TIME seek and its flush. Without
+the fix it fails on that warning.
+---
+ .../gst-plugins-bad/gst/mpegtsdemux/tsdemux.c | 73 +++++++++++++------
+ .../gst-plugins-bad/gst/mpegtsdemux/tsdemux.h |  6 ++
+ .../tests/check/elements/mpegtsdemux.c        | 65 +++++++++++++++++
+ 3 files changed, 123 insertions(+), 21 deletions(-)
+
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+index 3592fba0ae..e1bdadffe2 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.c
+@@ -486,6 +486,7 @@ gst_ts_demux_reset (MpegTSBase * base)
+   demux->group_id = G_MAXUINT;
+ 
+   demux->last_seek_offset = -1;
++  demux->seek_armed = FALSE;
+   demux->keyframe_scan = FALSE;
+   demux->keyframe_replay = FALSE;
+   demux->program_generation = 0;
+@@ -1227,6 +1228,41 @@ gst_ts_demux_get_pull_size (MpegTSBase * base, guint maximum)
+       demux->keyframe_scan_end - base->seek_offset);
+ }
+ 
++/* What the first data after a seek has to do: find a keyframe where one is
++ * needed, then start a segment there. */
++static void
++gst_ts_demux_arm_seek (GstTSDemux * demux)
++{
++  GstSeekFlags flags = demux->seek_flags;
++  GList *tmp;
++
++  /* Reset segment if we're not doing an accurate seek */
++  demux->reset_segment = (!(flags & GST_SEEK_FLAG_ACCURATE));
++  demux->keyframe_scan = demux->seek_keyframe_scan;
++  demux->keyframe_replay = FALSE;
++  demux->keyframe_common_start = demux->seek_segment.start;
++  demux->keyframe_restart_offset = demux->last_seek_offset;
++
++  if (!demux->program)
++    return;
++
++  for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
++    TSDemuxStream *stream = tmp->data;
++
++    /* A bounded pre-roll can start inside a GOP. Find H264 sync before
++     * pushing anything into the downstream preroll queues. */
++    stream->keyframe_forward = demux->keyframe_scan && stream->scan_function;
++    stream->keyframe_pes_offset = G_MAXUINT64;
++    stream->needs_keyframe = (flags & GST_SEEK_FLAG_ACCURATE) ||
++        (stream->keyframe_forward && stream->scan_function);
++
++    stream->seeked_pts = GST_CLOCK_TIME_NONE;
++    stream->seeked_dts = GST_CLOCK_TIME_NONE;
++    stream->first_pts = GST_CLOCK_TIME_NONE;
++    stream->need_newsegment = TRUE;
++  }
++}
++
+ static GstFlowReturn
+ gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event)
+ {
+@@ -1302,12 +1338,7 @@ gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event)
+       start_offset = MAX (start_offset, seek_floor);
+     base->seek_offset = start_offset;
+     demux->last_seek_offset = base->seek_offset;
+-    /* Reset segment if we're not doing an accurate seek */
+-    demux->reset_segment = (!(flags & GST_SEEK_FLAG_ACCURATE));
+     demux->keyframe_scan = FALSE;
+-    demux->keyframe_replay = FALSE;
+-    demux->keyframe_common_start = seeksegment.start;
+-    demux->keyframe_restart_offset = start_offset;
+     if ((flags & GST_SEEK_FLAG_KEY_UNIT) && !(flags & GST_SEEK_FLAG_ACCURATE) &&
+         keyunit_byte_window (demux, start_offset, &demux->keyframe_scan_end)) {
+       for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
+@@ -1319,22 +1350,10 @@ gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event)
+ 
+     /* Clear any existing segment - it will be recalculated after streaming recommences */
+     gst_event_replace (&demux->segment_event, NULL);
+-
+-    for (tmp = demux->program->stream_list; tmp; tmp = tmp->next) {
+-      TSDemuxStream *stream = tmp->data;
+-
+-      /* A bounded pre-roll can start inside a GOP. Find H264 sync before
+-       * pushing anything into the downstream preroll queues. */
+-      stream->keyframe_forward = demux->keyframe_scan && stream->scan_function;
+-      stream->keyframe_pes_offset = G_MAXUINT64;
+-      stream->needs_keyframe = (flags & GST_SEEK_FLAG_ACCURATE) ||
+-          (stream->keyframe_forward && stream->scan_function);
+-
+-      stream->seeked_pts = GST_CLOCK_TIME_NONE;
+-      stream->seeked_dts = GST_CLOCK_TIME_NONE;
+-      stream->first_pts = GST_CLOCK_TIME_NONE;
+-      stream->need_newsegment = TRUE;
+-    }
++    demux->seek_segment = seeksegment;
++    demux->seek_flags = flags;
++    demux->seek_keyframe_scan = demux->keyframe_scan;
++    gst_ts_demux_arm_seek (demux);
+   } else {
+     /* Position didn't change, just update the output segment based on
+      * our new one */
+@@ -1349,6 +1368,11 @@ gst_ts_demux_do_seek (MpegTSBase * base, GstEvent * event)
+   }
+   g_mutex_unlock (&demux->lock);
+ 
++  /* In push mode nothing has stopped the streaming thread yet. Old data that it
++   * still pushes spends what was armed above, on a segment that the flush then
++   * drops, so gst_ts_demux_flush() arms it again. */
++  demux->seek_armed = update && base->mode == BASE_MODE_PUSHING;
++
+   /* Commit the new segment */
+   memcpy (&base->out_segment, &seeksegment, sizeof (GstSegment));
+   /* And prepare to restart */
+@@ -4541,7 +4565,14 @@ gst_ts_demux_flush (MpegTSBase * base, gboolean hard)
+     gst_tag_list_unref (demux->global_tags);
+     demux->global_tags = NULL;
+   }
++  if (demux->seek_armed && !hard && base->mode == BASE_MODE_SEEKING) {
++    g_mutex_lock (&demux->lock);
++    base->out_segment = demux->seek_segment;
++    gst_ts_demux_arm_seek (demux);
++    g_mutex_unlock (&demux->lock);
++  }
+   if (hard) {
++    demux->seek_armed = FALSE;
+     /* For pull mode seeks the current segment needs to be preserved */
+     demux->rate = 1.0;
+     gst_segment_init (&base->out_segment, GST_FORMAT_UNDEFINED);
+diff --git a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.h b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.h
+index f118e73467..90aa6094d4 100644
+--- a/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.h
++++ b/subprojects/gst-plugins-bad/gst/mpegtsdemux/tsdemux.h
+@@ -103,6 +103,12 @@ struct _GstTSDemux
+   /* Used when seeking for a keyframe to go backward in the stream */
+   guint64 last_seek_offset;
+ 
++  /* What a push mode seek armed, to arm it again once its flush is over */
++  gboolean seek_armed;
++  GstSegment seek_segment;
++  GstSeekFlags seek_flags;
++  gboolean seek_keyframe_scan;
++
+   /* Bounded discovery/replay for retained H264 KEY_UNIT seeks. */
+   gboolean keyframe_scan;
+   gboolean keyframe_replay;
+diff --git a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+index 04a34877c1..c7e79e1da5 100644
+--- a/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
++++ b/subprojects/gst-plugins-bad/tests/check/elements/mpegtsdemux.c
+@@ -680,6 +680,70 @@ GST_START_TEST (test_tsdemux_ring_seek_clamps_preroll)
+ 
+ GST_END_TEST;
+ 
++/* Old data gets through between the TIME seek and its flush, as it can while the
++ * streaming thread is pushing. */
++static gboolean
++tsdemux_seek_event_racing_old_data (GstPad * pad, GstObject * parent,
++    GstEvent * event)
++{
++  GstSegment segment;
++  GstBuffer *old;
++
++  if (GST_EVENT_TYPE (event) != GST_EVENT_SEEK) {
++    gst_event_unref (event);
++    return TRUE;
++  }
++  gst_event_parse_seek (event, NULL, &segment.format, NULL, NULL, NULL, NULL,
++      NULL);
++  gst_event_unref (event);
++  if (segment.format != GST_FORMAT_BYTES)
++    return FALSE;
++
++  old = gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY,
++      (guint8 *) aac_ts, sizeof (aac_ts), 0, sizeof (aac_ts), NULL, NULL);
++  GST_BUFFER_OFFSET (old) = 0;
++  gst_pad_push (pad, old);
++  gst_pad_push_event (pad, gst_event_new_flush_start ());
++  gst_pad_push_event (pad, gst_event_new_flush_stop (TRUE));
++  gst_segment_init (&segment, GST_FORMAT_BYTES);
++  gst_pad_push_event (pad, gst_event_new_segment (&segment));
++  return TRUE;
++}
++
++GST_START_TEST (test_tsdemux_seek_keeps_its_segment_when_old_data_races_it)
++{
++  GstHarness *h = tsdemux_live_harness_flags (LIVE_QUERY_BYTE_SEEKING);
++  GstQuery *query = gst_query_new_buffering (GST_FORMAT_TIME);
++  GstBuffer *buffer;
++  GstEvent *event;
++  const GstSegment *segment;
++  gint64 start, stop;
++
++  fail_unless (gst_pad_peer_query (h->sinkpad, query));
++  gst_query_parse_buffering_range (query, NULL, &start, &stop, NULL);
++  gst_query_unref (query);
++  gst_pad_set_event_function (h->srcpad, tsdemux_seek_event_racing_old_data);
++  fail_unless (gst_pad_push_event (h->sinkpad,
++          gst_event_new_seek (1.0, GST_FORMAT_TIME,
++              GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
++              GST_SEEK_TYPE_SET, start + (stop - start) / 2,
++              GST_SEEK_TYPE_NONE, -1)));
++
++  buffer = gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY,
++      (guint8 *) aac_ts, sizeof (aac_ts), 0, sizeof (aac_ts), NULL, NULL);
++  GST_BUFFER_OFFSET (buffer) = 0;
++  fail_unless_equals_int (gst_harness_push (h, buffer), GST_FLOW_OK);
++  event = gst_pad_get_sticky_event (h->sinkpad, GST_EVENT_SEGMENT, 0);
++  fail_unless (event != NULL);
++  gst_event_parse_segment (event, &segment);
++  fail_unless_equals_int (segment->format, GST_FORMAT_TIME);
++  fail_unless (segment->time > 0);
++  gst_event_unref (event);
++  gst_harness_teardown (h);
++}
++
++GST_END_TEST;
++
+ GST_START_TEST (test_tsdemux_accurate_seek_target_expires)
+ {
+   GstHarness *h = tsdemux_live_harness_flags (LIVE_QUERY_BYTE_SEEKING);
+@@ -1596,6 +1660,7 @@ mpegtsdemux_suite (void)
+   tcase_add_test (tc, test_tsdemux_keyunit_multiau_paused_preview);
+   tcase_add_test (tc, test_tsdemux_keyunit_hard_flush_during_discovery);
+   tcase_add_test (tc, test_tsdemux_retained_keyunit_without_repeated_headers);
++  tcase_add_test (tc, test_tsdemux_seek_keeps_its_segment_when_old_data_races_it);
+   tcase_add_test (tc, test_tsdemux_accurate_seek_target_expires);
+   tcase_add_test (tc, test_tsdemux_accurate_seek_waits_for_refill);
+   tcase_add_test (tc, test_tsdemux_ignore_pcr_rollover);
+-- 
+2.56.1
+

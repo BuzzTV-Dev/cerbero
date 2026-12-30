@@ -1,0 +1,233 @@
+From d2b9be32b7a74eb06b6465fa81869197a18d49dd Mon Sep 17 00:00:00 2001
+From: Maksym Vasylchuk <mvasilchuk@gmail.com>
+Date: Tue, 8 Dec 2026 19:43:14 +0200
+Subject: [PATCH] decodebin3: scope software video decoder policy to one
+ instance
+
+---
+ .../gst/playback/gstdecodebin3.c              |  39 +++++-
+ .../tests/check/elements/decodebin.c          | 115 ++++++++++++++++++
+ 2 files changed, 151 insertions(+), 3 deletions(-)
+
+diff --git a/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c b/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
+index b199adf..53feb79 100644
+--- a/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
++++ b/subprojects/gst-plugins-base/gst/playback/gstdecodebin3.c
+@@ -299,6 +299,7 @@ struct _GstDecodebin3
+   /* Factories */
+   GMutex factories_lock;
+   guint32 factories_cookie;
++  gboolean software_video_decode;
+   /* All DECODABLE factories */
+   GList *factories;
+   /* Only DECODER factories */
+@@ -445,7 +446,8 @@ struct _DecodebinOutputStream
+ enum
+ {
+   PROP_0,
+-  PROP_CAPS
++  PROP_CAPS,
++  PROP_BUZZTV_SOFTWARE_VIDEO_DECODE
+ };
+ 
+ /* signals */
+@@ -655,6 +657,13 @@ gst_decodebin3_class_init (GstDecodebin3Class * klass)
+           "The caps on which to stop decoding. (NULL = default)",
+           GST_TYPE_CAPS, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+ 
++  /* Private per-open BuzzTV policy. Never alter registry ranks: multiple players
++   * can require different decoder policies in the same process. */
++  g_object_class_install_property (gobject_klass, PROP_BUZZTV_SOFTWARE_VIDEO_DECODE,
++      g_param_spec_boolean ("buzztv-software-video-decode", "Software video decode",
++          "Exclude hardware video decoders for this instance (set before playback)",
++          FALSE, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY));
++
+   /**
+    * GstDecodebin3::select-stream:
+    * @decodebin: a #GstDecodebin3
+@@ -857,6 +866,18 @@ gst_decodebin3_set_property (GObject * object, guint prop_id,
+       dbin->caps = g_value_dup_boxed (value);
+       GST_OBJECT_UNLOCK (dbin);
+       break;
++    case PROP_BUZZTV_SOFTWARE_VIDEO_DECODE:
++      g_mutex_lock (&dbin->factories_lock);
++      dbin->software_video_decode = g_value_get_boolean (value);
++      /* A stopped/reused instance may already have populated its cache. */
++      gst_plugin_feature_list_free (dbin->factories);
++      dbin->factories = NULL;
++      g_list_free (dbin->decoder_factories);
++      dbin->decoder_factories = NULL;
++      g_list_free (dbin->decodable_factories);
++      dbin->decodable_factories = NULL;
++      g_mutex_unlock (&dbin->factories_lock);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -875,6 +896,11 @@ gst_decodebin3_get_property (GObject * object, guint prop_id, GValue * value,
+       g_value_set_boxed (value, dbin->caps);
+       GST_OBJECT_UNLOCK (dbin);
+       break;
++    case PROP_BUZZTV_SOFTWARE_VIDEO_DECODE:
++      g_mutex_lock (&dbin->factories_lock);
++      g_value_set_boolean (value, dbin->software_video_decode);
++      g_mutex_unlock (&dbin->factories_lock);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -2294,9 +2320,16 @@ gst_decode_bin_update_factories_list (GstDecodebin3 * dbin)
+     for (tmp = dbin->factories; tmp; tmp = tmp->next) {
+       GstElementFactory *fact = (GstElementFactory *) tmp->data;
+       if (gst_element_factory_list_is_type (fact,
+-              GST_ELEMENT_FACTORY_TYPE_DECODER))
++              GST_ELEMENT_FACTORY_TYPE_DECODER)) {
++        if (dbin->software_video_decode &&
++            gst_element_factory_list_is_type (fact,
++                GST_ELEMENT_FACTORY_TYPE_MEDIA_VIDEO |
++                GST_ELEMENT_FACTORY_TYPE_MEDIA_IMAGE) &&
++            gst_element_factory_list_is_type (fact,
++                GST_ELEMENT_FACTORY_TYPE_HARDWARE))
++          continue;
+         dbin->decoder_factories = g_list_append (dbin->decoder_factories, fact);
+-      else
++      } else
+         dbin->decodable_factories =
+             g_list_append (dbin->decodable_factories, fact);
+     }
+diff --git a/subprojects/gst-plugins-base/tests/check/elements/decodebin.c b/subprojects/gst-plugins-base/tests/check/elements/decodebin.c
+index f27fb7c..16c4f76 100644
+--- a/subprojects/gst-plugins-base/tests/check/elements/decodebin.c
++++ b/subprojects/gst-plugins-base/tests/check/elements/decodebin.c
+@@ -615,6 +615,120 @@ GST_START_TEST (test_parser_negotiation)
+ 
+ GST_END_TEST;
+ 
++/* A higher-ranked decoder with hardware metadata, sharing the deterministic
++ * fake decoder's behavior. No platform GPU/codec is needed for this policy test. */
++typedef GstFakeH264Decoder GstFakeHardwareH264Decoder;
++typedef GstFakeH264DecoderClass GstFakeHardwareH264DecoderClass;
++static GType gst_fake_hardware_h264_decoder_get_type (void);
++G_DEFINE_TYPE (GstFakeHardwareH264Decoder, gst_fake_hardware_h264_decoder,
++    gst_fake_h264_decoder_get_type ());
++
++static void
++gst_fake_hardware_h264_decoder_class_init (GstFakeHardwareH264DecoderClass * klass)
++{
++  gst_element_class_set_metadata (GST_ELEMENT_CLASS (klass),
++      "FakeHardwareH264Decoder", "Codec/Decoder/Video/Hardware", "policy test", "me");
++}
++
++static void
++gst_fake_hardware_h264_decoder_init (GstFakeHardwareH264Decoder * self)
++{
++}
++
++/* Motion JPEG hardware decoders may be classified Image rather than Video. */
++typedef GstFakeH264Decoder GstFakeHardwareImageDecoder;
++typedef GstFakeH264DecoderClass GstFakeHardwareImageDecoderClass;
++static GType gst_fake_hardware_image_decoder_get_type (void);
++G_DEFINE_TYPE (GstFakeHardwareImageDecoder, gst_fake_hardware_image_decoder,
++    gst_fake_h264_decoder_get_type ());
++
++static void
++gst_fake_hardware_image_decoder_class_init (GstFakeHardwareImageDecoderClass * klass)
++{
++  gst_element_class_set_metadata (GST_ELEMENT_CLASS (klass),
++      "FakeHardwareImageDecoder", "Codec/Decoder/Image/Hardware", "policy test", "me");
++}
++
++static void
++gst_fake_hardware_image_decoder_init (GstFakeHardwareImageDecoder * self)
++{
++}
++
++static void
++software_policy_element_added (GstBin * bin, GstBin * sub_bin,
++    GstElement * element, gint * counts)
++{
++  GstElementFactory *factory = gst_element_get_factory (element);
++  const gchar *name = factory ? GST_OBJECT_NAME (factory) : "";
++  if (g_str_equal (name, "policyhwh264dec"))
++    g_atomic_int_inc (&counts[0]);
++  else if (g_str_equal (name, "policyswh264dec"))
++    g_atomic_int_inc (&counts[1]);
++  else if (g_str_equal (name, "policyhwimagedec"))
++    g_atomic_int_inc (&counts[2]);
++}
++
++GST_START_TEST (test_decodebin3_software_video_is_per_instance)
++{
++  guint i;
++  GstElementFactory *hardware;
++
++  fail_unless (gst_element_register (NULL, "fakeh264parse", GST_RANK_PRIMARY + 101,
++          gst_fake_h264_parser_get_type ()));
++  fail_unless (gst_element_register (NULL, "policyswh264dec", GST_RANK_PRIMARY + 100,
++          gst_fake_h264_decoder_get_type ()));
++  fail_unless (gst_element_register (NULL, "policyhwh264dec", GST_RANK_PRIMARY + 200,
++          gst_fake_hardware_h264_decoder_get_type ()));
++  fail_unless (gst_element_register (NULL, "policyhwimagedec", GST_RANK_PRIMARY + 300,
++          gst_fake_hardware_image_decoder_get_type ()));
++  hardware = gst_element_factory_find ("policyhwh264dec");
++
++  /* Default -> Software -> Default: the middle session must not change registry
++   * ranks or leave the next session software-only. */
++  for (i = 0; i < 3; i++) {
++    GstElement *pipe = gst_pipeline_new (NULL);
++    GstElement *src = gst_element_factory_make ("fakesrc", NULL);
++    GstElement *filter = gst_element_factory_make ("capsfilter", NULL);
++    GstElement *dec = gst_element_factory_make ("decodebin3", NULL);
++    GstCaps *caps = gst_caps_from_string ("video/x-h264");
++    GstMessage *msg;
++    gint counts[3] = { 0, 0, 0 };
++
++    fail_unless (src && filter && dec);
++    g_object_set (src, "num-buffers", 5, "sizetype", 2, "filltype", 2,
++        "can-activate-pull", FALSE, NULL);
++    g_object_set (filter, "caps", caps, NULL);
++    gst_caps_unref (caps);
++    /* Old plugins keep their default selection, so RED fails on the actual
++     * selected decoder rather than a missing-property warning. */
++    if (g_object_class_find_property (G_OBJECT_GET_CLASS (dec),
++            "buzztv-software-video-decode"))
++      g_object_set (dec, "buzztv-software-video-decode", i == 1, NULL);
++    g_signal_connect (dec, "deep-element-added",
++        G_CALLBACK (software_policy_element_added), counts);
++    g_signal_connect (dec, "pad-added",
++        G_CALLBACK (parser_negotiation_pad_added_cb), pipe);
++    gst_bin_add_many (GST_BIN (pipe), src, filter, dec, NULL);
++    fail_unless (gst_element_link_many (src, filter, dec, NULL));
++    fail_if (gst_element_set_state (pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE);
++    msg = gst_bus_timed_pop_filtered (GST_ELEMENT_BUS (pipe),
++        5 * GST_SECOND, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
++    fail_unless (msg != NULL);
++    fail_unless_equals_int (GST_MESSAGE_TYPE (msg), GST_MESSAGE_EOS);
++    gst_message_unref (msg);
++    gst_element_set_state (pipe, GST_STATE_NULL);
++    gst_object_unref (pipe);
++    fail_unless_equals_int (g_atomic_int_get (&counts[0]), 0);
++    fail_unless_equals_int (g_atomic_int_get (&counts[1]), i == 1 ? 1 : 0);
++    fail_unless_equals_int (g_atomic_int_get (&counts[2]), i == 1 ? 0 : 1);
++    fail_unless_equals_int (gst_plugin_feature_get_rank (GST_PLUGIN_FEATURE (hardware)),
++        GST_RANK_PRIMARY + 200);
++  }
++  gst_object_unref (hardware);
++}
++
++GST_END_TEST;
++
+ GST_START_TEST (test_buffering_aggregation)
+ {
+   GstElement *pipe, *decodebin;
+@@ -720,6 +834,7 @@ decodebin_suite (void)
+   tcase_add_test (tc_chain, test_mp3_parser_loop);
+   tcase_add_test (tc_chain, test_parser_negotiation);
+   tcase_add_test (tc_chain, test_buffering_aggregation);
++  tcase_add_test (tc_chain, test_decodebin3_software_video_is_per_instance);
+ 
+   return s;
+ }
+-- 
+2.56.1
+

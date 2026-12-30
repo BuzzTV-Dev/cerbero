@@ -70,6 +70,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check Android assembly guards
+        run: python3 -m unittest discover -s ci/buzztv -p test_android_assembly.py
+
       - name: Free up disk space
         # The build tree, sources, NDK and Rust toolchains come to ~25 GB, and a
         # stock runner has around 25 GB free. These four are the big

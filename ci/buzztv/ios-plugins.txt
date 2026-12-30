@@ -1,0 +1,30 @@
+# Mobile playback plugins: Android manifest minus Android/GL outputs, plus Apple decode/audio.
+# No recorder muxers or teletext.
+coreelements
+typefindfunctions
+playback
+soup
+adaptivedemux2
+icydemux
+id3demux
+mpegtsdemux
+isomp4
+matroska
+ogg
+videoparsersbad
+audioparsers
+videoconvertscale
+audioconvert
+audioresample
+volume
+libav
+app
+subparse
+closedcaption
+rsclosedcaption
+dvbsuboverlay
+videofilter
+deinterlace
+audiofx
+applemedia
+osxaudio
