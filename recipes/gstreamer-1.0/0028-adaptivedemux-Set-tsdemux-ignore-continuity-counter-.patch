@@ -1,0 +1,34 @@
+From 0d2cedaeca82cca74907f61084067462e2236430 Mon Sep 17 00:00:00 2001
+From: Jan Schmidt <jan@centricular.com>
+Date: Thu, 18 Jun 2026 15:23:42 +1000
+Subject: [PATCH 28/28] adaptivedemux: Set tsdemux ignore-continuity-counter
+ property
+
+Check for the new ignore-continuity-counter property and set it
+it to true on tsdemux if present. Some HLS streams are broken
+at fragment boundaries and only play back correctly if we ignore
+the discontinuity.
+
+Part-of: <https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/11884>
+---
+ .../ext/adaptivedemux2/gstadaptivedemux-stream.c           | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux-stream.c b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux-stream.c
+index bce6c57..2d8739a 100644
+--- a/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux-stream.c
++++ b/subprojects/gst-plugins-good/ext/adaptivedemux2/gstadaptivedemux-stream.c
+@@ -1136,6 +1136,13 @@ parsebin_deep_element_added_cb (GstBin * parsebin, GstBin * unused,
+   if (G_OBJECT_TYPE (element) == tsdemux_type) {
+     GST_DEBUG_OBJECT (demux, "Overriding tsdemux ignore-pcr to TRUE");
+     g_object_set (element, "ignore-pcr", TRUE, NULL);
++
++    if (g_object_class_find_property (G_OBJECT_GET_CLASS (element),
++            "ignore-continuity-counter")) {
++      GST_DEBUG_OBJECT (demux,
++          "Overriding tsdemux ignore-continuity-counter to TRUE");
++      g_object_set (element, "ignore-continuity-counter", TRUE, NULL);
++    }
+   }
+ }
+ 

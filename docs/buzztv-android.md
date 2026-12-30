@@ -1116,4 +1116,31 @@ patch, and not with it.
 The 25 patches apply to upstream a9657aa and give tree
 `5cc329f438cd0fc13517b0fdd1ff49db840ab910`.
 
+The Android SDK is published as `android-1.28.9.18` (run 52800679064). On the phone it
+stopped all 1,038 opens of 12 rounds of quick channel changes, with no hang and no crash.
+
+## 28. Sound or picture lost at the start, and restarted packet counters (trial 1.28.9.19)
+
+- **0026.** When the last track of a stream reached `decodebin3`, the output of that
+  track was set up as soon as its pad was idle, which can be before its caps arrived.
+  Its decoder was then looked up by what the demuxer had announced
+  (`audio/mpeg, mpegversion=4, profile=lc`, no `stream-format`), none accepts that, and
+  the track was dropped as missing a plugin. A channel opened without its sound, or
+  without its picture, or never began. Such a pad is left alone now until its caps event,
+  which sets the output up. Upstream's main has this fault. A slot that is reused for
+  another stream still has the caps of the one before and isn't covered.
+- **0027 and 0028.** Upstream's 0fcf108d and bb8af1f8 (for 1.30), without their change
+  to the plugin documentation. Some servers restart the MPEG-TS continuity counters at
+  each HLS segment. `tsdemux` took that for lost packets and threw the start of every
+  segment away, with its keyframe, so the picture smeared all the time. `hlsdemux2` now
+  tells it to ignore the counters. MPEG-TS over plain HTTP still uses them.
+
+Host checks. 0026: a player opening an HLS stream with subtitles lost its sound in 1 of
+72 starts, and with 50 ms added before a track's caps in 8 of 8; with the patch and the
+same delay in none of 8. 0027 and 0028: five segments made by `ffmpeg` one by one smeared
+from the second segment on, and play clean with the patches.
+
+The 28 patches apply to upstream a9657aa and give tree
+`fa28ba79c2a0e1b86045df73bf8d6c59ccce06ec`.
+
 Production app pins and defaults are unchanged.
